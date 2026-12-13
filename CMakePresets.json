@@ -1,0 +1,29 @@
+{
+  "version": 6,
+  "configurePresets": [
+    {
+      "name": "win-base",
+      "hidden": true,
+      "generator": "Ninja",
+      "toolchainFile": "${sourceDir}/cmake/toolchain-llvm-mingw.cmake"
+    },
+    {
+      "name": "win-release",
+      "displayName": "Windows x64 Release (llvm-mingw)",
+      "inherits": "win-base",
+      "binaryDir": "${sourceDir}/build/win-release",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
+    },
+    {
+      "name": "win-debug",
+      "displayName": "Windows x64 Debug (llvm-mingw)",
+      "inherits": "win-base",
+      "binaryDir": "${sourceDir}/build/win-debug",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" }
+    }
+  ],
+  "buildPresets": [
+    { "name": "win-release", "configurePreset": "win-release" },
+    { "name": "win-debug", "configurePreset": "win-debug" }
+  ]
+}

@@ -1,0 +1,48 @@
+#version 460
+// Generic escape-time kernel. The host replaces the two marker lines below with:
+//   precision marker: one of precision/*.glsl, which defines CPX and the c_* complex API
+//   fractal marker:   one of fractals/*.glsl, which defines FRACTAL_DEGREE, fractal_init,
+//                     fractal_step and optionally FRACTAL_HAS_INTERIOR + fractal_interior
+// Output: smooth iteration count per pixel, or -1 for points that never escaped.
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(r32f, binding = 0) uniform writeonly image2D u_out;
+
+uniform ivec2  u_size;        // full target size in pixels
+uniform ivec2  u_tileOffset;  // origin of this dispatch inside the target
+uniform dvec2  u_center;      // complex-plane coordinate of the target's center
+uniform double u_pixelSize;   // complex-plane units per pixel
+uniform int    u_maxIter;
+uniform float  u_bailout2;
+uniform float  u_params[8];
+
+//@PRECISION@
+
+//@FRACTAL@
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy) + u_tileOffset;
+    if (any(greaterThanEqual(px, u_size))) return;
+
+    // Pixel coordinate is formed in fp64 (a handful of ops per pixel), then
+    // converted to the iteration precision.
+    dvec2 p = u_center + (dvec2(px) + 0.5lf - dvec2(u_size) * 0.5lf) * u_pixelSize;
+
+    float result = -1.0;
+#ifdef FRACTAL_HAS_INTERIOR
+    if (!fractal_interior(p))
+#endif
+    {
+        CPX z, c;
+        fractal_init(p, z, c);
+        for (int i = 0; i < u_maxIter; ++i) {
+            z = fractal_step(z, c);
+            float r2 = c_norm2(z);
+            if (r2 > u_bailout2) {
+                // Continuous (smooth) iteration count.
+                result = max(0.0, float(i) + 1.0 - log2(0.5 * log(r2)) / log2(FRACTAL_DEGREE));
+                break;
+            }
+        }
+    }
+    imageStore(u_out, px, vec4(result));
+}
