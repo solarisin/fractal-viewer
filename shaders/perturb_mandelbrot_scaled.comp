@@ -1,0 +1,145 @@
+#version 460
+// Perturbation + BLA kernel for deep zooms, with "scaled" fp32 deltas: every
+// small quantity is a vec2 mantissa (max-norm in [0.5, 1)) plus an int
+// exponent shared by both components. Arithmetic runs on fp32 units, but the
+// range is unlimited, so frames stay fast far below fp32's 1e-38 floor
+// (native fp64 runs at 1/64 rate on consumer GPUs).
+//
+// Same algorithm as perturb_mandelbrot.comp: delta' = (2Z + delta) delta + dc,
+// BLA skips while |delta| < R, rebase when |Z + delta| < |delta|.
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(r32f, binding = 0) uniform writeonly image2D u_out;
+
+layout(std430, binding = 1) readonly buffer RefOrbit { vec4 u_ref[]; };  // (mant.xy, exp, 0)
+layout(std430, binding = 2) readonly buffer BlaData { vec4 u_bla[]; };   // 2 per entry: (A.xy, Aexp, log2 R), (B.xy, Bexp, 0)
+
+uniform ivec2  u_size;
+uniform ivec2  u_tileOffset;
+uniform dvec2  u_refOffset;
+uniform double u_pixelSize;
+uniform int    u_refCount;
+uniform int    u_maxIter;
+uniform float  u_bailout2;
+uniform int    u_blaLevels;
+uniform int    u_blaOffset[32];
+uniform int    u_blaCount[32];
+
+const int kZeroExp = -1000000;  // exponent of an exact zero
+
+vec2 cmul(vec2 a, vec2 b) { return vec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x); }
+float nrmInf(vec2 a) { return max(abs(a.x), abs(a.y)); }
+
+// x * 2^k without relying on ldexp outside its defined exponent range.
+vec2 sldexp(vec2 x, int k) {
+    if (k < -300) return vec2(0.0);
+    if (k < -120) return ldexp(ldexp(x, ivec2(-120)), ivec2(max(k + 120, -149)));
+    if (k > 120) return ldexp(ldexp(x, ivec2(120)), ivec2(min(k - 120, 120)));
+    return ldexp(x, ivec2(k));
+}
+
+void normalize(inout vec2 m, inout int e) {
+    float mx = nrmInf(m);
+    if (mx == 0.0) { m = vec2(0.0); e = kZeroExp; return; }
+    int k;
+    frexp(mx, k);
+    m = sldexp(m, -k);
+    e += k;
+}
+
+// (m1 * 2^e1) + (m2 * 2^e2), normalized.
+void addScaled(vec2 m1, int e1, vec2 m2, int e2, out vec2 m, out int e) {
+    if (m1 == vec2(0.0)) e1 = kZeroExp;
+    if (m2 == vec2(0.0)) e2 = kZeroExp;
+    e = max(e1, e2);
+    m = sldexp(m1, e1 - e) + sldexp(m2, e2 - e);
+    normalize(m, e);
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy) + u_tileOffset;
+    if (any(greaterThanEqual(px, u_size))) return;
+
+    // dc = pixel minus reference, formed in fp64 then split into mantissa/exponent.
+    dvec2 off = u_refOffset + (dvec2(px) + 0.5lf - dvec2(u_size) * 0.5lf) * u_pixelSize;
+    vec2 c = vec2(0.0);
+    int f = kZeroExp;
+    double om = max(abs(off.x), abs(off.y));
+    if (om > 0.0lf) {
+        frexp(om, f);
+        c = vec2(off * ldexp(1.0lf, -f));
+    }
+
+    vec2 d = vec2(0.0);  // delta mantissa
+    int e = kZeroExp;    // delta exponent
+    int m = 0;
+    int n = 0;
+    float result = -1.0;
+
+    while (n < u_maxIter) {
+        vec4 R = u_ref[m];
+        vec2 zm = R.xy;
+        int ze = int(R.z);
+
+        // z = Z + delta. When Z dominates by far, delta cannot matter here.
+        vec2 zReal;
+        bool dominated = ze - e > 40;
+        vec2 zs = vec2(0.0);
+        if (dominated) {
+            zReal = sldexp(zm, ze);
+        } else {
+            zs = sldexp(zm, ze - e) + d;  // z in units of 2^e
+            zReal = sldexp(zs, e);
+        }
+        float r2 = dot(zReal, zReal);
+        if (r2 > u_bailout2) {
+            result = max(0.0, float(n) - log2(0.5 * log(r2)));
+            break;
+        }
+        if (m == u_refCount - 1) {
+            // Reference exhausted: continue from z itself on Z_0 = 0.
+            addScaled(zm, ze, d, e, d, e);
+            m = 0;
+            zm = vec2(0.0);
+            ze = kZeroExp;
+        } else if (!dominated && nrmInf(zs) < nrmInf(d)) {
+            d = zs;  // rebase: |z| < |delta|
+            normalize(d, e);
+            m = 0;
+            zm = vec2(0.0);
+            ze = kZeroExp;
+        }
+
+        bool skipped = false;
+        if (m > 0 && u_blaLevels > 0 && m - 1 < u_blaCount[0]) {
+            float logdz = float(e) + log2(nrmInf(d) * 1.4142135);  // >= log2 |delta|
+            if (logdz < u_bla[(u_blaOffset[0] + m - 1) * 2].w) {
+                int k = 0;
+                int kmax = (m == 1) ? u_blaLevels - 1 : min(findLSB(m - 1), u_blaLevels - 1);
+                while (k < kmax) {
+                    int k1 = k + 1;
+                    int j1 = (m - 1) >> k1;
+                    if (j1 >= u_blaCount[k1] || n + (1 << k1) > u_maxIter) break;
+                    if (!(logdz < u_bla[(u_blaOffset[k1] + j1) * 2].w)) break;
+                    k = k1;
+                }
+                if (n + (1 << k) <= u_maxIter) {
+                    int b = (u_blaOffset[k] + ((m - 1) >> k)) * 2;
+                    vec4 A = u_bla[b], B = u_bla[b + 1];
+                    addScaled(cmul(A.xy, d), int(A.z) + e, cmul(B.xy, c), int(B.z) + f, d, e);
+                    m += 1 << k;
+                    n += 1 << k;
+                    skipped = true;
+                }
+            }
+        }
+        if (!skipped) {
+            vec2 wm;
+            int we;
+            addScaled(2.0 * zm, ze, d, e, wm, we);              // w = 2Z + delta
+            addScaled(cmul(wm, d), we + e, c, f, d, e);         // delta' = w delta + dc
+            ++m;
+            ++n;
+        }
+    }
+    imageStore(u_out, px, vec4(result));
+}

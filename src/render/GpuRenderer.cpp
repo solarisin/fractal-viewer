@@ -158,11 +158,13 @@ bool GpuRenderer::compute(const ComputeRequest& req, IterTarget& target, std::st
     return true;
 }
 
-GLuint GpuRenderer::perturbProgram(bool doubleDelta, std::string& err) {
-    const std::string key = doubleDelta ? "perturb/double" : "perturb/float";
+GLuint GpuRenderer::perturbProgram(DeltaType type, std::string& err) {
+    const char* names[] = {"perturb/float", "perturb/double", "perturb/scaled"};
+    const std::string key = names[static_cast<int>(type)];
     if (auto it = programs_.find(key); it != programs_.end()) return it->second;
-    std::string src(shaders::get("perturb_mandelbrot.comp"));
-    replaceOnce(src, "//@DEFINES@", doubleDelta ? "#define DELTA_DOUBLE" : "");
+    std::string src(shaders::get(type == DeltaType::Scaled ? "perturb_mandelbrot_scaled.comp"
+                                                           : "perturb_mandelbrot.comp"));
+    replaceOnce(src, "//@DEFINES@", type == DeltaType::Double ? "#define DELTA_DOUBLE" : "");
     std::string log;
     GLuint cs = gl::compileShader(GL_COMPUTE_SHADER, src, log);
     GLuint prog = cs ? gl::linkProgram({cs}, log) : 0;
@@ -174,45 +176,82 @@ GLuint GpuRenderer::perturbProgram(bool doubleDelta, std::string& err) {
     return prog;
 }
 
+namespace {
+
+// Splits a complex double into an fp32 mantissa pair (max-norm in [0.5, 1)) and
+// a shared exponent, as used by perturb_mandelbrot_scaled.comp.
+void splitScaled(double x, double y, float* out) {
+    const double mx = std::max(std::fabs(x), std::fabs(y));
+    if (mx == 0.0 || !std::isfinite(mx)) {
+        out[0] = out[1] = 0.0f;
+        out[2] = -1000000.0f;
+        return;
+    }
+    int k = 0;
+    std::frexp(mx, &k);
+    out[0] = static_cast<float>(std::ldexp(x, -k));
+    out[1] = static_cast<float>(std::ldexp(y, -k));
+    out[2] = static_cast<float>(k);
+}
+
+} // namespace
+
 void GpuRenderer::uploadPerturbData(const PerturbedRequest& req) {
-    const int tier = req.doubleDelta ? 1 : 0;
+    const int tier = static_cast<int>(req.delta);
     if (!refBuf_) glCreateBuffers(1, &refBuf_);
     if (!blaBuf_) glCreateBuffers(1, &blaBuf_);
 
-    auto upload = [&](GLuint buf, const std::vector<double>& src, bool isBla) {
-        if (src.empty()) {
-            const double zero[6] = {};
-            glNamedBufferData(buf, sizeof(zero), zero, GL_STATIC_DRAW);
-            return;
+    auto put = [](GLuint buf, const void* data, size_t bytes) {
+        static const float zero[8] = {};
+        if (bytes == 0) { data = zero; bytes = sizeof(zero); }
+        glNamedBufferData(buf, static_cast<GLsizeiptr>(bytes), data, GL_STATIC_DRAW);
+    };
+
+    if (refUploaded_ != req.refVersion || uploadedTier_ != tier) {
+        const auto& z = req.ref->z;
+        if (req.delta == DeltaType::Double) {
+            put(refBuf_, z.data(), z.size() * sizeof(double));
+        } else if (req.delta == DeltaType::Float) {
+            std::vector<float> f(z.begin(), z.end());
+            put(refBuf_, f.data(), f.size() * sizeof(float));
+        } else {
+            std::vector<float> f(z.size() * 2, 0.0f);  // vec4 per entry
+            for (size_t i = 0; i < z.size() / 2; ++i) splitScaled(z[2 * i], z[2 * i + 1], &f[4 * i]);
+            put(refBuf_, f.data(), f.size() * sizeof(float));
         }
-        if (req.doubleDelta) {
-            glNamedBufferData(buf, static_cast<GLsizeiptr>(src.size() * sizeof(double)), src.data(), GL_STATIC_DRAW);
-            return;
-        }
-        std::vector<float> f(src.size());
-        for (size_t i = 0; i < src.size(); ++i) f[i] = static_cast<float>(src[i]);
-        if (isBla) {
+        refUploaded_ = req.refVersion;
+    }
+
+    if (blaUploaded_ != req.blaVersion || uploadedTier_ != tier) {
+        const auto& b = req.bla->data;  // 5 doubles per entry: A, B, R
+        if (req.delta == DeltaType::Double) {
+            put(blaBuf_, b.data(), b.size() * sizeof(double));
+        } else if (req.delta == DeltaType::Float) {
+            std::vector<float> f(b.begin(), b.end());
             // An entry whose coefficients overflow fp32 must never be used.
             for (size_t e = 0; e + 4 < f.size(); e += 5)
                 for (int c = 0; c < 4; ++c)
                     if (!std::isfinite(f[e + c])) f[e + 4] = 0.0f;
+            put(blaBuf_, f.data(), f.size() * sizeof(float));
+        } else {
+            const size_t entries = b.size() / 5;
+            std::vector<float> f(entries * 8, 0.0f);  // 2 vec4 per entry
+            for (size_t i = 0; i < entries; ++i) {
+                const double* s = &b[i * 5];
+                float* o = &f[i * 8];
+                splitScaled(s[0], s[1], o);
+                o[3] = s[4] > 0.0 ? static_cast<float>(std::log2(s[4])) : -1e30f;
+                splitScaled(s[2], s[3], o + 4);
+            }
+            put(blaBuf_, f.data(), f.size() * sizeof(float));
         }
-        glNamedBufferData(buf, static_cast<GLsizeiptr>(f.size() * sizeof(float)), f.data(), GL_STATIC_DRAW);
-    };
-
-    if (refUploaded_ != req.refVersion || uploadedTier_ != tier) {
-        upload(refBuf_, req.ref->z, false);
-        refUploaded_ = req.refVersion;
-    }
-    if (blaUploaded_ != req.blaVersion || uploadedTier_ != tier) {
-        upload(blaBuf_, req.bla->data, true);
         blaUploaded_ = req.blaVersion;
     }
     uploadedTier_ = tier;
 }
 
 bool GpuRenderer::computePerturbed(const PerturbedRequest& req, IterTarget& target, std::string& err) {
-    GLuint prog = perturbProgram(req.doubleDelta, err);
+    GLuint prog = perturbProgram(req.delta, err);
     if (!prog) return false;
     uploadPerturbData(req);
 

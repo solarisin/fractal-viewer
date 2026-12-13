@@ -38,7 +38,7 @@ static void printUsage() {
         "  --size <W>x<H>        window or export size (default 1600x900)\n"
         "  --fractal <id>        mandelbrot | julia | burning_ship\n"
         "  --view <re> <im> <h>  start at center re+im*i with visible height h\n"
-        "  --precision <p>       auto | float | df64 | double | perturbation (GPU)\n"
+        "  --precision <p>       auto | float | df64 | double | perturbation | perturbation-fp64\n"
         "  --cpu                 use the SIMD CPU backend where available\n"
         "  --iterations <n>      fixed iteration limit (default: automatic)\n");
 }

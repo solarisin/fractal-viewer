@@ -18,6 +18,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <ctime>
 #include <filesystem>
 #include <string>
@@ -30,11 +31,11 @@ namespace {
 constexpr double kBailout2 = 256.0 * 256.0;  // large bailout keeps smooth coloring accurate
 
 enum class Backend { Gpu = 0, Cpu = 1 };
-enum class PrecisionMode { Auto = 0, Float, DoubleFloat, Double, Perturbation };
+enum class PrecisionMode { Auto = 0, Float, DoubleFloat, Double, Perturbation, PerturbationFp64 };
 
 // How a GPU frame is computed: direct iteration at some precision, or
 // perturbation against a high-precision reference orbit.
-enum class Method { Float, DoubleFloat, Double, PerturbFloat, PerturbDouble };
+enum class Method { Float, DoubleFloat, Double, PerturbFloat, PerturbScaled, PerturbDouble };
 
 const char* methodName(Method m) {
     switch (m) {
@@ -42,12 +43,15 @@ const char* methodName(Method m) {
     case Method::DoubleFloat: return "double-float (df64)";
     case Method::Double: return "double (fp64)";
     case Method::PerturbFloat: return "perturbation + BLA (fp32 deltas)";
+    case Method::PerturbScaled: return "perturbation + BLA (scaled fp32 deltas)";
     case Method::PerturbDouble: return "perturbation + BLA (fp64 deltas)";
     }
     return "?";
 }
 
-bool isPerturb(Method m) { return m == Method::PerturbFloat || m == Method::PerturbDouble; }
+bool isPerturb(Method m) {
+    return m == Method::PerturbFloat || m == Method::PerturbScaled || m == Method::PerturbDouble;
+}
 
 Precision toPrecision(Method m) {
     switch (m) {
@@ -70,9 +74,11 @@ Method autoDirect(const ViewState& v, int h) {
     return Method::Double;
 }
 
-// fp32 deltas are fine while the pixel spacing stays well inside fp32's exponent range.
+// Plain fp32 deltas while the pixel spacing stays well inside fp32's exponent
+// range; below that, fp32 mantissas with a separate exponent.
 Method perturbTier(const ViewState& v, int h) {
-    return v.pixelSize(h) > 1e-34 ? Method::PerturbFloat : Method::PerturbDouble;
+    static const bool forceScaled = std::getenv("FV_FORCE_SCALED") != nullptr;  // debugging aid
+    return v.pixelSize(h) > 1e-30 && !forceScaled ? Method::PerturbFloat : Method::PerturbScaled;
 }
 
 bool precisionExhausted(const ViewState& v, int h, Method m) {
@@ -82,6 +88,7 @@ bool precisionExhausted(const ViewState& v, int h, Method m) {
     case Method::DoubleFloat: return r < 2e-14;
     case Method::Double: return r < 1e-15;
     case Method::PerturbFloat: return v.pixelSize(h) < 1e-36;
+    case Method::PerturbScaled:
     case Method::PerturbDouble: return false;
     }
     return false;
@@ -244,6 +251,8 @@ Method Viewer::methodFor(int targetHeight) const {
     case PrecisionMode::Double: return Method::Double;
     case PrecisionMode::Perturbation:
         return canPerturb ? perturbTier(view_, targetHeight) : autoDirect(view_, targetHeight);
+    case PrecisionMode::PerturbationFp64:
+        return canPerturb ? Method::PerturbDouble : autoDirect(view_, targetHeight);
     case PrecisionMode::Auto: break;
     }
     // Direct fp32, then df64 (faster than perturbation while it is exact
@@ -283,6 +292,8 @@ bool Viewer::computeInto(IterTarget& target, int w, int h, bool forExport) {
         const bool dbl = method == Method::PerturbDouble;
         // BLA tolerance matches the precision the deltas are iterated in.
         const double epsilon = dbl ? std::ldexp(1.0, -53) : std::ldexp(1.0, -24);
+        const DeltaType delta = dbl ? DeltaType::Double
+                                : method == Method::PerturbScaled ? DeltaType::Scaled : DeltaType::Float;
         const auto frame = perturb_.prepare(view_, w, h, iterations(), kBailout2, epsilon);
         PerturbedRequest req;
         req.ref = frame.ref;
@@ -294,7 +305,7 @@ bool Viewer::computeInto(IterTarget& target, int w, int h, bool forExport) {
         req.pixelSize = view_.pixelSize(h);
         req.maxIter = iterations();
         req.bailout2 = kBailout2;
-        req.doubleDelta = dbl;
+        req.delta = delta;
         req.syncPerTile = forExport;
         if (frame.refRebuilt) refMs_ = frame.ref->ms;
         if (frame.blaRebuilt) blaMs_ = frame.bla->ms;
@@ -455,7 +466,7 @@ void Viewer::drawUi() {
     ImGui::TextWrapped("Im %s", im.c_str());
     ImGui::Text("Zoom %.4g x   (height %.3g)", zoom(), view_.height);
     if (view_.height <= ViewState::kMinHeight * 1.0001)
-        ImGui::TextColored(ImVec4(1, 0.6f, 0.2f, 1), "Zoom limit reached (extended-exponent deltas not implemented yet)");
+        ImGui::TextColored(ImVec4(1, 0.6f, 0.2f, 1), "Zoom limit reached (1e-290)");
     if (ImGui::Button("Reset view (R)")) { view_ = fractal().defaultView; dirty_ = true; }
     ImGui::SameLine();
     if (ImGui::Button("Copy location")) {
@@ -487,8 +498,9 @@ void Viewer::drawUi() {
 
     if (!cpuActive()) {
         int pm = static_cast<int>(precisionMode_);
-        const char* modes[] = {"Auto", "float (fp32)", "double-float (df64)", "double (fp64)", "perturbation + BLA"};
-        if (ImGui::Combo("Precision", &pm, modes, 5)) { precisionMode_ = static_cast<PrecisionMode>(pm); dirty_ = true; }
+        const char* modes[] = {"Auto", "float (fp32)", "double-float (df64)", "double (fp64)", "perturbation + BLA",
+                               "perturbation (fp64 deltas)"};
+        if (ImGui::Combo("Precision", &pm, modes, 6)) { precisionMode_ = static_cast<PrecisionMode>(pm); dirty_ = true; }
         ImGui::TextWrapped("Using %s", methodName(lastMethod_));
         if (lastH_ > 0 && precisionExhausted(view_, lastH_, lastMethod_))
             ImGui::TextColored(ImVec4(1, 0.6f, 0.2f, 1), fractal().perturbation
@@ -603,6 +615,7 @@ int Viewer::run(const AppOptions& opt) {
     if (opt.precision == "df64") precisionMode_ = PrecisionMode::DoubleFloat;
     if (opt.precision == "double") precisionMode_ = PrecisionMode::Double;
     if (opt.precision == "perturbation") precisionMode_ = PrecisionMode::Perturbation;
+    if (opt.precision == "perturbation-fp64") precisionMode_ = PrecisionMode::PerturbationFp64;
     if (opt.cpu) backend_ = Backend::Cpu;
     if (opt.iterations > 0) {
         autoIter_ = false;
@@ -658,12 +671,16 @@ int Viewer::runBench() {
         bool cpuReference;  // CPU fp64 is only a valid reference while fp64 resolves pixels
     };
     const double sx = -0.743643887037158704752191506114774, sy = 0.131825904205311970493132056385139;
+    const char* kSx = "-0.743643887037158704752191506114774";
+    const char* kSy = "0.131825904205311970493132056385139";
     // c = i is a Misiurewicz point: exact in binary and detailed at every depth.
     const BenchView views[] = {
         {"overview", fractals()[0].defaultView, 1000, true},
         {"seahorse 1e-4", {sx, sy, 1e-4}, 3000, true},
         {"seahorse 1e-9", {sx, sy, 1e-9}, 8000, true},
         {"seahorse 1e-11", {sx, sy, 1e-11}, 12000, true},
+        {"seahorse 1e-25", {BigFixed::fromString(kSx), BigFixed::fromString(kSy), 1e-25}, 20000, false},
+        {"seahorse 1e-31", {BigFixed::fromString(kSx), BigFixed::fromString(kSy), 1e-31}, 20000, false},
         {"c=i 1e-30", {0.0, 1.0, 1e-30}, 20000, false},
         {"c=i 1e-100", {0.0, 1.0, 1e-100}, 50000, false},
         {"c=i 1e-250", {0.0, 1.0, 1e-250}, 100000, false},
@@ -695,7 +712,7 @@ int Viewer::runBench() {
             std::printf("%-15s %-34s %9.2f %8.0f %10s\n", bv.name, label, cms, W * double(H) / (cms * 1000), "ref");
         }
 
-        std::vector<PrecisionMode> modes = {PrecisionMode::Perturbation};
+        std::vector<PrecisionMode> modes = {PrecisionMode::Perturbation, PrecisionMode::PerturbationFp64};
         if (bv.cpuReference)
             modes = {PrecisionMode::Float, PrecisionMode::DoubleFloat, PrecisionMode::Double, PrecisionMode::Perturbation};
 

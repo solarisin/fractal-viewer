@@ -60,6 +60,7 @@ src/
 shaders/
   escape_time.comp      generic escape-time compute kernel
   perturb_mandelbrot.comp  perturbation + BLA kernel (fp32 or fp64 deltas)
+  perturb_mandelbrot_scaled.comp  same, with fp32 mantissa + int exponent deltas
   precision/*.glsl      complex arithmetic in fp32, df64 (double-float) or fp64
   fractals/*.glsl       per-fractal init/step functions
   colorize.vert/.frag   palette mapping + supersample resolve
@@ -79,8 +80,10 @@ shaders/
   method from the pixel spacing.
 - **Deep zoom.** The view center is a fixed-point `BigFixed` number whose precision grows
   with zoom. One reference orbit is iterated on the CPU at that precision, and every pixel
-  iterates only its difference from it, `delta' = (2Z + delta) delta + dc`, in fp32 (pixel
-  spacing above 1e-34) or fp64. A bilinear-approximation table skips up to thousands of
+  iterates only its difference from it, `delta' = (2Z + delta) delta + dc`, in fp32 while the
+  pixel spacing is above 1e-30. Deeper than that, fp32 would underflow, so each delta
+  carries an fp32 mantissa plus a separate integer exponent ("scaled" deltas). That keeps
+  deep frames at fp32 speed instead of falling back to fp64, which runs at 1/64 rate. A bilinear-approximation table skips up to thousands of
   iterations at a time while the step stays linear. When the pixel's orbit passes closer
   to zero than its delta, the pixel rebases onto the start of the reference orbit, so
   glitches never need detecting. The reference and table are reused while you pan, and
@@ -101,17 +104,20 @@ shaders/
 
 Deep zoom (perturbation + BLA, same machine and resolution), at the Misiurewicz point c = i:
 
-| Depth | Delta type | Frame | Reference orbit | BLA table |
-| --- | --- | ---: | ---: | ---: |
-| 1e-30, 20k iterations | fp32 | 1.0 ms | 1.0 ms (192 bits) | 0.4 ms |
-| 1e-100, 50k iterations | fp64 | 9.5 ms | 3.2 ms (448 bits) | 0.9 ms |
-| 1e-250, 100k iterations | fp64 | 10.0 ms | 10.0 ms (960 bits) | 1.8 ms |
+| Depth | Scaled fp32 deltas | fp64 deltas | Reference orbit | BLA table |
+| --- | ---: | ---: | ---: | ---: |
+| 1e-30, 20k iterations | 2.1 ms | 9.3 ms | 1.5 ms (192 bits) | 0.6 ms |
+| 1e-100, 50k iterations | 2.2 ms | 9.6 ms | 3.8 ms (448 bits) | 1.4 ms |
+| 1e-250, 100k iterations | 2.0 ms | 10.1 ms | 10.1 ms (960 bits) | 1.9 ms |
+
+Seahorse valley at 1e-31 with 20k iterations takes 2.9 ms with scaled deltas and 98 ms
+with fp64 deltas. These were measured with another viewer window open, so they run a little high.
 
 \* fp32 is already visibly wrong at this depth. A dash means the image is fully degenerate.
 
 ## Roadmap
 
-- Zoom past 1e-290: extended-exponent (float + int exponent) deltas
+- Zoom past 1e-290: the view height is still a double (the scaled deltas already go deeper)
 - Perturbation for more formulas (Burning Ship, Multibrot), and a CPU AVX-512 perturbation path
 - Reference orbit off the UI thread, Karatsuba multiplication for very deep references
 - Progressive and tiled refinement, with rendering off the UI thread

@@ -55,6 +55,10 @@ struct ColorParams {
     std::array<float, 3> interior{0.0f, 0.0f, 0.0f};
 };
 
+// How perturbation deltas are stored: plain fp32 (pixel spacing above ~1e-30),
+// native fp64, or fp32 mantissa + int exponent ("scaled", any depth at fp32 speed).
+enum class DeltaType { Float = 0, Double = 1, Scaled = 2 };
+
 // One frame of perturbation rendering (Mandelbrot), prepared by PerturbationEngine.
 struct PerturbedRequest {
     const ReferenceOrbit* ref = nullptr;
@@ -65,7 +69,7 @@ struct PerturbedRequest {
     double pixelSize = 0;
     int maxIter = 500;
     double bailout2 = 256.0 * 256.0;
-    bool doubleDelta = false;  // fp64 deltas (needed below ~1e-34 pixel spacing)
+    DeltaType delta = DeltaType::Float;
     bool syncPerTile = false;
 };
 
@@ -86,7 +90,7 @@ public:
 
 private:
     GLuint program(const FractalDef& f, Precision p, std::string& err);
-    GLuint perturbProgram(bool doubleDelta, std::string& err);
+    GLuint perturbProgram(DeltaType type, std::string& err);
     void dispatchTiles(GLuint prog, int w, int h, int tile, bool syncPerTile);
     void uploadPerturbData(const PerturbedRequest& req);
 
