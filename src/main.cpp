@@ -38,7 +38,7 @@ static void printUsage() {
         "  --size <W>x<H>        window or export size (default 1600x900)\n"
         "  --fractal <id>        mandelbrot | julia | burning_ship\n"
         "  --view <re> <im> <h>  start at center re+im*i with visible height h\n"
-        "  --precision <p>       auto | float | df64 | double (GPU)\n"
+        "  --precision <p>       auto | float | df64 | double | perturbation (GPU)\n"
         "  --cpu                 use the SIMD CPU backend where available\n"
         "  --iterations <n>      fixed iteration limit (default: automatic)\n");
 }
@@ -63,8 +63,8 @@ int main(int argc, char** argv) {
             opt.fractal = argv[++i];
         } else if (a == "--view" && i + 3 < argc) {
             opt.hasView = true;
-            opt.centerX = std::strtod(argv[++i], nullptr);
-            opt.centerY = std::strtod(argv[++i], nullptr);
+            opt.centerX = argv[++i];
+            opt.centerY = argv[++i];
             opt.viewHeight = std::strtod(argv[++i], nullptr);
         } else if (a == "--precision" && i + 1 < argc) {
             opt.precision = argv[++i];

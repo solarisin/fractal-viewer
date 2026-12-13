@@ -2,6 +2,7 @@
 
 #include "core/ViewState.h"
 #include "fractals/FractalDef.h"
+#include "perturb/Perturbation.h"
 
 #include <glad/gl.h>
 
@@ -54,6 +55,20 @@ struct ColorParams {
     std::array<float, 3> interior{0.0f, 0.0f, 0.0f};
 };
 
+// One frame of perturbation rendering (Mandelbrot), prepared by PerturbationEngine.
+struct PerturbedRequest {
+    const ReferenceOrbit* ref = nullptr;
+    const BlaTable* bla = nullptr;
+    uint64_t refVersion = 0;
+    uint64_t blaVersion = 0;
+    double offsetX = 0, offsetY = 0;  // view center minus reference point
+    double pixelSize = 0;
+    int maxIter = 500;
+    double bailout2 = 256.0 * 256.0;
+    bool doubleDelta = false;  // fp64 deltas (needed below ~1e-34 pixel spacing)
+    bool syncPerTile = false;
+};
+
 class GpuRenderer {
 public:
     bool init(std::string& err);
@@ -61,6 +76,8 @@ public:
 
     // Fills `target` (already sized) with iteration counts for the request.
     bool compute(const ComputeRequest& req, IterTarget& target, std::string& err);
+    // Same, using perturbation against a reference orbit with BLA.
+    bool computePerturbed(const PerturbedRequest& req, IterTarget& target, std::string& err);
     // Draws `target` into the currently bound framebuffer at outW x outH.
     void colorize(const IterTarget& target, const ColorParams& cp, int outW, int outH);
 
@@ -69,12 +86,18 @@ public:
 
 private:
     GLuint program(const FractalDef& f, Precision p, std::string& err);
+    GLuint perturbProgram(bool doubleDelta, std::string& err);
+    void dispatchTiles(GLuint prog, int w, int h, int tile, bool syncPerTile);
+    void uploadPerturbData(const PerturbedRequest& req);
 
     std::map<std::string, GLuint> programs_;
     GLuint colorProgram_ = 0;
     GLuint vao_ = 0;
     GLuint timer_ = 0;
     bool timerPending_ = false;
+    GLuint refBuf_ = 0, blaBuf_ = 0;
+    uint64_t refUploaded_ = 0, blaUploaded_ = 0;
+    int uploadedTier_ = -1;
 };
 
 } // namespace fv

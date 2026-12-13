@@ -66,6 +66,8 @@ add_executable(fractal-viewer
   src/cpu/MandelbrotKernels.cpp
   src/cpu/ThreadPool.cpp
   src/fractals/Fractals.cpp
+  src/perturb/BigFixed.cpp
+  src/perturb/Perturbation.cpp
   src/render/EmbeddedShaders.cpp
   src/render/GlUtil.cpp
   src/render/GpuRenderer.cpp

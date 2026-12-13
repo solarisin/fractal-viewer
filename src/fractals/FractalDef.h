@@ -30,6 +30,7 @@ struct FractalDef {
     ViewState defaultView;
     std::vector<ParamDesc> params;
     CpuRowFn cpuRow = nullptr; // optional SIMD CPU implementation
+    bool perturbation = false; // deep zoom via perturbation + BLA (GPU)
 };
 
 std::span<const FractalDef> fractals();

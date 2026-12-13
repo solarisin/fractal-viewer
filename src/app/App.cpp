@@ -2,6 +2,7 @@
 
 #include "cpu/CpuRenderer.h"
 #include "fractals/FractalDef.h"
+#include "perturb/Perturbation.h"
 #include "render/GpuRenderer.h"
 #include "render/Palette.h"
 
@@ -29,34 +30,66 @@ namespace {
 constexpr double kBailout2 = 256.0 * 256.0;  // large bailout keeps smooth coloring accurate
 
 enum class Backend { Gpu = 0, Cpu = 1 };
-enum class PrecisionMode { Auto = 0, Float, DoubleFloat, Double };
+enum class PrecisionMode { Auto = 0, Float, DoubleFloat, Double, Perturbation };
+
+// How a GPU frame is computed: direct iteration at some precision, or
+// perturbation against a high-precision reference orbit.
+enum class Method { Float, DoubleFloat, Double, PerturbFloat, PerturbDouble };
+
+const char* methodName(Method m) {
+    switch (m) {
+    case Method::Float: return "float (fp32)";
+    case Method::DoubleFloat: return "double-float (df64)";
+    case Method::Double: return "double (fp64)";
+    case Method::PerturbFloat: return "perturbation + BLA (fp32 deltas)";
+    case Method::PerturbDouble: return "perturbation + BLA (fp64 deltas)";
+    }
+    return "?";
+}
+
+bool isPerturb(Method m) { return m == Method::PerturbFloat || m == Method::PerturbDouble; }
+
+Precision toPrecision(Method m) {
+    switch (m) {
+    case Method::DoubleFloat: return Precision::DoubleFloat;
+    case Method::Double: return Precision::Double;
+    default: return Precision::Float;
+    }
+}
 
 // Pixel spacing relative to the magnitude of the numbers being iterated.
 double relativePixelSize(const ViewState& v, int h) {
-    const double mag = std::max({std::abs(v.centerX), std::abs(v.centerY), v.height, 2.0});
+    const double mag = std::max({std::abs(v.centerX.toDouble()), std::abs(v.centerY.toDouble()), v.height, 2.0});
     return v.pixelSize(h) / mag;
 }
 
-Precision autoPrecision(const ViewState& v, int h) {
+Method autoDirect(const ViewState& v, int h) {
     const double r = relativePixelSize(v, h);
-    if (r > 1e-5) return Precision::Float;
-    if (r > 1e-13) return Precision::DoubleFloat;
-    return Precision::Double;
+    if (r > 1e-5) return Method::Float;
+    if (r > 1e-13) return Method::DoubleFloat;
+    return Method::Double;
 }
 
-bool precisionExhausted(const ViewState& v, int h, Precision p) {
+// fp32 deltas are fine while the pixel spacing stays well inside fp32's exponent range.
+Method perturbTier(const ViewState& v, int h) {
+    return v.pixelSize(h) > 1e-34 ? Method::PerturbFloat : Method::PerturbDouble;
+}
+
+bool precisionExhausted(const ViewState& v, int h, Method m) {
     const double r = relativePixelSize(v, h);
-    switch (p) {
-    case Precision::Float: return r < 1e-6;
-    case Precision::DoubleFloat: return r < 2e-14;
-    case Precision::Double: return r < 1e-15;
+    switch (m) {
+    case Method::Float: return r < 1e-6;
+    case Method::DoubleFloat: return r < 2e-14;
+    case Method::Double: return r < 1e-15;
+    case Method::PerturbFloat: return v.pixelSize(h) < 1e-36;
+    case Method::PerturbDouble: return false;
     }
     return false;
 }
 
 int autoIterations(double zoom) {
     const double z = std::log2(std::max(1.0, zoom));
-    return std::clamp(static_cast<int>(256 + 64 * std::pow(z, 1.25)), 256, 200000);
+    return std::clamp(static_cast<int>(256 + 64 * std::pow(z, 1.25)), 256, 1000000);
 }
 
 std::string timestampedPath() {
@@ -80,7 +113,7 @@ private:
     void selectFractal(int index);
     double zoom() const { return fractal().defaultView.height / view_.height; }
     int iterations() const { return autoIter_ ? autoIterations(zoom()) : maxIter_; }
-    Precision precisionFor(int targetHeight) const;
+    Method methodFor(int targetHeight) const;
     bool cpuActive() const { return backend_ == Backend::Cpu && fractal().cpuRow; }
     ColorParams colorParams() const;
 
@@ -100,6 +133,7 @@ private:
     GLFWwindow* window_ = nullptr;
     GpuRenderer gpu_;
     cpu::CpuRenderer cpu_;
+    PerturbationEngine perturb_;
     IterTarget screen_;
     std::vector<GLuint> paletteTex_;
     std::vector<float> cpuBuffer_;
@@ -139,8 +173,14 @@ private:
     double lastFullMs_ = 0.0;
     double lastComputeMs_ = 0.0;
     bool lastComputeCpu_ = false;
-    Precision lastPrecision_ = Precision::Float;
+    Method lastMethod_ = Method::Float;
     int lastW_ = 0, lastH_ = 0;
+    // Perturbation stats for the panel
+    int refLength_ = 0;
+    bool refEscaped_ = false;
+    double refMs_ = 0, blaMs_ = 0;
+    int blaLevels_ = 0;
+    int refLimbs_ = 0;
 };
 
 // ---- setup --------------------------------------------------------------------
@@ -196,14 +236,21 @@ void Viewer::selectFractal(int index) {
     dirty_ = true;
 }
 
-Precision Viewer::precisionFor(int targetHeight) const {
+Method Viewer::methodFor(int targetHeight) const {
+    const bool canPerturb = fractal().perturbation;
     switch (precisionMode_) {
-    case PrecisionMode::Float: return Precision::Float;
-    case PrecisionMode::DoubleFloat: return Precision::DoubleFloat;
-    case PrecisionMode::Double: return Precision::Double;
+    case PrecisionMode::Float: return Method::Float;
+    case PrecisionMode::DoubleFloat: return Method::DoubleFloat;
+    case PrecisionMode::Double: return Method::Double;
+    case PrecisionMode::Perturbation:
+        return canPerturb ? perturbTier(view_, targetHeight) : autoDirect(view_, targetHeight);
     case PrecisionMode::Auto: break;
     }
-    return autoPrecision(view_, targetHeight);
+    // Direct fp32, then df64 (faster than perturbation while it is exact
+    // enough), then perturbation where supported.
+    const Method direct = autoDirect(view_, targetHeight);
+    if (direct != Method::Double || !canPerturb) return direct;
+    return perturbTier(view_, targetHeight);
 }
 
 ColorParams Viewer::colorParams() const {
@@ -227,17 +274,50 @@ bool Viewer::computeInto(IterTarget& target, int w, int h, bool forExport) {
         target.upload(cpuBuffer_.data());
         return true;
     }
+    const Method method = methodFor(h);
+    lastMethod_ = method;
+    lastComputeCpu_ = false;
+    std::string err;
+
+    if (isPerturb(method)) {
+        const bool dbl = method == Method::PerturbDouble;
+        // BLA tolerance matches the precision the deltas are iterated in.
+        const double epsilon = dbl ? std::ldexp(1.0, -53) : std::ldexp(1.0, -24);
+        const auto frame = perturb_.prepare(view_, w, h, iterations(), kBailout2, epsilon);
+        PerturbedRequest req;
+        req.ref = frame.ref;
+        req.bla = frame.bla;
+        req.refVersion = frame.refVersion;
+        req.blaVersion = frame.blaVersion;
+        req.offsetX = frame.offsetX;
+        req.offsetY = frame.offsetY;
+        req.pixelSize = view_.pixelSize(h);
+        req.maxIter = iterations();
+        req.bailout2 = kBailout2;
+        req.doubleDelta = dbl;
+        req.syncPerTile = forExport;
+        if (frame.refRebuilt) refMs_ = frame.ref->ms;
+        if (frame.blaRebuilt) blaMs_ = frame.bla->ms;
+        refLength_ = frame.ref->count() - 1;
+        refEscaped_ = frame.ref->escaped;
+        refLimbs_ = frame.ref->cx.limbs();
+        blaLevels_ = frame.bla->levels();
+        if (!gpu_.computePerturbed(req, target, err)) {
+            error_ = err;
+            std::fprintf(stderr, "%s\n", err.c_str());
+            return false;
+        }
+        return true;
+    }
+
     ComputeRequest req;
     req.fractal = &fractal();
     req.view = view_;
     req.maxIter = iterations();
     req.bailout2 = kBailout2;
     req.params = params_;
-    req.precision = precisionFor(h);
+    req.precision = toPrecision(method);
     req.syncPerTile = forExport;
-    lastPrecision_ = req.precision;
-    lastComputeCpu_ = false;
-    std::string err;
     if (!gpu_.compute(req, target, err)) {
         error_ = err;
         std::fprintf(stderr, "%s\n", err.c_str());
@@ -299,12 +379,12 @@ void Viewer::onScroll(GLFWwindow* w, double, double dy) {
 
 // Zooms by `factor` (<1 zooms in) keeping the point under (fx, fy) fixed.
 void Viewer::zoomAt(double fx, double fy, int fbW, int fbH, double factor) {
+    const double newHeight = std::clamp(view_.height * factor, ViewState::kMinHeight, ViewState::kMaxHeight);
+    factor = newHeight / view_.height;
     const double ps = view_.pixelSize(fbH);
-    const double wx = view_.centerX + (fx - fbW * 0.5) * ps;
-    const double wy = view_.centerY + (fbH * 0.5 - fy) * ps;
-    view_.height *= factor;
-    view_.centerX = wx + (view_.centerX - wx) * factor;
-    view_.centerY = wy + (view_.centerY - wy) * factor;
+    const double ox = (fx - fbW * 0.5) * ps, oy = (fbH * 0.5 - fy) * ps;  // cursor relative to center
+    view_.height = newHeight;
+    view_.pan(ox * (1.0 - factor), oy * (1.0 - factor));
     dirty_ = true;
 }
 
@@ -329,8 +409,7 @@ void Viewer::handleInput(int fbW, int fbH) {
     }
     if (dragging_ && (mx != dragX_ || my != dragY_)) {
         const double ps = view_.pixelSize(fbH);
-        view_.centerX -= (mx - dragX_) * ps;
-        view_.centerY += (my - dragY_) * ps;
+        view_.pan(-(mx - dragX_) * ps, (my - dragY_) * ps);
         dragX_ = mx;
         dragY_ = my;
         dirty_ = true;
@@ -370,10 +449,22 @@ void Viewer::drawUi() {
     }
 
     ImGui::SeparatorText("View");
-    ImGui::Text("Center  %.17g", view_.centerX);
-    ImGui::Text("        %+.17gi", view_.centerY);
-    ImGui::Text("Zoom    %.4g x", zoom());
+    const int digits = std::clamp(static_cast<int>(-std::log10(view_.height)) + 6, 16, 400);
+    const std::string re = view_.centerX.toString(digits), im = view_.centerY.toString(digits);
+    ImGui::TextWrapped("Re %s", re.c_str());
+    ImGui::TextWrapped("Im %s", im.c_str());
+    ImGui::Text("Zoom %.4g x   (height %.3g)", zoom(), view_.height);
+    if (view_.height <= ViewState::kMinHeight * 1.0001)
+        ImGui::TextColored(ImVec4(1, 0.6f, 0.2f, 1), "Zoom limit reached (extended-exponent deltas not implemented yet)");
     if (ImGui::Button("Reset view (R)")) { view_ = fractal().defaultView; dirty_ = true; }
+    ImGui::SameLine();
+    if (ImGui::Button("Copy location")) {
+        char h[32];
+        std::snprintf(h, sizeof(h), "%.17g", view_.height);
+        const std::string loc = "--fractal " + std::string(fractal().id) + " --view " + re + " " + im + " " + h;
+        ImGui::SetClipboardText(loc.c_str());
+    }
+    ImGui::SetItemTooltip("Copies command-line arguments that reopen this view");
 
     ImGui::SeparatorText("Iteration");
     dirty_ |= ImGui::Checkbox("Auto iterations", &autoIter_);
@@ -396,11 +487,13 @@ void Viewer::drawUi() {
 
     if (!cpuActive()) {
         int pm = static_cast<int>(precisionMode_);
-        const char* modes[] = {"Auto", "float (fp32)", "double-float (df64)", "double (fp64)"};
-        if (ImGui::Combo("Precision", &pm, modes, 4)) { precisionMode_ = static_cast<PrecisionMode>(pm); dirty_ = true; }
-        ImGui::Text("Using %s", precisionName(lastPrecision_));
-        if (lastH_ > 0 && precisionExhausted(view_, lastH_, lastPrecision_))
-            ImGui::TextColored(ImVec4(1, 0.6f, 0.2f, 1), "Precision limit reached: deep zoom needs perturbation");
+        const char* modes[] = {"Auto", "float (fp32)", "double-float (df64)", "double (fp64)", "perturbation + BLA"};
+        if (ImGui::Combo("Precision", &pm, modes, 5)) { precisionMode_ = static_cast<PrecisionMode>(pm); dirty_ = true; }
+        ImGui::TextWrapped("Using %s", methodName(lastMethod_));
+        if (lastH_ > 0 && precisionExhausted(view_, lastH_, lastMethod_))
+            ImGui::TextColored(ImVec4(1, 0.6f, 0.2f, 1), fractal().perturbation
+                ? "Precision limit reached: select Auto or perturbation"
+                : "Precision limit reached for this fractal");
     } else if (lastH_ > 0 && relativePixelSize(view_, lastH_) < 1e-15) {
         ImGui::TextColored(ImVec4(1, 0.6f, 0.2f, 1), "fp64 precision limit reached");
     }
@@ -424,6 +517,11 @@ void Viewer::drawUi() {
 
     ImGui::SeparatorText("Stats");
     ImGui::Text("%.0f FPS", ImGui::GetIO().Framerate);
+    if (!lastComputeCpu_ && isPerturb(lastMethod_)) {
+        ImGui::Text("Reference: %d iterations%s, %d bits", refLength_, refEscaped_ ? " (escaped)" : "",
+                    (refLimbs_ - 1) * 64);
+        ImGui::Text("           %.1f ms   BLA: %d levels, %.1f ms", refMs_, blaLevels_, blaMs_);
+    }
     if (lastComputeMs_ > 0) {
         ImGui::Text("%s compute %.2f ms  (%dx%d, %.0f Mpix/s)", lastComputeCpu_ ? "CPU" : "GPU", lastComputeMs_,
                     lastW_, lastH_, lastW_ * double(lastH_) / (lastComputeMs_ * 1000.0));
@@ -496,10 +594,15 @@ int Viewer::run(const AppOptions& opt) {
     }
     for (int i = 0; i < static_cast<int>(fractals().size()); ++i)
         if (opt.fractal == fractals()[i].id) selectFractal(i);
-    if (opt.hasView) view_ = {opt.centerX, opt.centerY, opt.viewHeight};
+    if (opt.hasView) {
+        view_ = ViewState(BigFixed::fromString(opt.centerX), BigFixed::fromString(opt.centerY),
+                          std::clamp(opt.viewHeight, ViewState::kMinHeight, ViewState::kMaxHeight));
+        view_.ensurePrecision();
+    }
     if (opt.precision == "float") precisionMode_ = PrecisionMode::Float;
     if (opt.precision == "df64") precisionMode_ = PrecisionMode::DoubleFloat;
     if (opt.precision == "double") precisionMode_ = PrecisionMode::Double;
+    if (opt.precision == "perturbation") precisionMode_ = PrecisionMode::Perturbation;
     if (opt.cpu) backend_ = Backend::Cpu;
     if (opt.iterations > 0) {
         autoIter_ = false;
@@ -552,19 +655,24 @@ int Viewer::runBench() {
         const char* name;
         ViewState view;
         int iters;
+        bool cpuReference;  // CPU fp64 is only a valid reference while fp64 resolves pixels
     };
     const double sx = -0.743643887037158704752191506114774, sy = 0.131825904205311970493132056385139;
+    // c = i is a Misiurewicz point: exact in binary and detailed at every depth.
     const BenchView views[] = {
-        {"overview", fractals()[0].defaultView, 1000},
-        {"seahorse 1e-4", {sx, sy, 1e-4}, 3000},
-        {"seahorse 1e-9", {sx, sy, 1e-9}, 8000},
-        {"seahorse 1e-11", {sx, sy, 1e-11}, 12000},
+        {"overview", fractals()[0].defaultView, 1000, true},
+        {"seahorse 1e-4", {sx, sy, 1e-4}, 3000, true},
+        {"seahorse 1e-9", {sx, sy, 1e-9}, 8000, true},
+        {"seahorse 1e-11", {sx, sy, 1e-11}, 12000, true},
+        {"c=i 1e-30", {0.0, 1.0, 1e-30}, 20000, false},
+        {"c=i 1e-100", {0.0, 1.0, 1e-100}, 50000, false},
+        {"c=i 1e-250", {0.0, 1.0, 1e-250}, 100000, false},
     };
     constexpr int W = 1920, H = 1080, kRuns = 5;
 
     std::printf("GPU: %s\nCPU: %s fp64, %u threads\nResolution %dx%d, median of %d runs\n\n", glRenderer_.c_str(),
                 cpu::isaName(), cpu_.threads(), W, H, kRuns);
-    std::printf("%-16s %-20s %10s %10s %12s\n", "view", "backend", "ms", "Mpix/s", "agree CPU");
+    std::printf("%-15s %-34s %9s %8s %10s\n", "view", "method", "ms", "Mpix/s", "agree CPU");
 
     selectFractal(0);
     backend_ = Backend::Gpu;
@@ -577,17 +685,23 @@ int Viewer::runBench() {
         autoIter_ = false;
         maxIter_ = bv.iters;
 
-        // CPU reference (fp64).
-        std::vector<double> cpuTimes;
-        for (int r = 0; r < kRuns; ++r)
-            cpuTimes.push_back(cpu_.render(fractal(), view_, W, H, maxIter_, kBailout2, params_, cpuRef));
-        double cms = median(cpuTimes);
-        char label[64];
-        std::snprintf(label, sizeof(label), "CPU %s", cpu::isaName());
-        std::printf("%-16s %-20s %10.2f %10.0f %12s\n", bv.name, label, cms, W * double(H) / (cms * 1000), "ref");
+        if (bv.cpuReference) {
+            std::vector<double> cpuTimes;
+            for (int r = 0; r < kRuns; ++r)
+                cpuTimes.push_back(cpu_.render(fractal(), view_, W, H, maxIter_, kBailout2, params_, cpuRef));
+            const double cms = median(cpuTimes);
+            char label[64];
+            std::snprintf(label, sizeof(label), "CPU %s fp64", cpu::isaName());
+            std::printf("%-15s %-34s %9.2f %8.0f %10s\n", bv.name, label, cms, W * double(H) / (cms * 1000), "ref");
+        }
 
-        for (PrecisionMode pm : {PrecisionMode::Float, PrecisionMode::DoubleFloat, PrecisionMode::Double}) {
+        std::vector<PrecisionMode> modes = {PrecisionMode::Perturbation};
+        if (bv.cpuReference)
+            modes = {PrecisionMode::Float, PrecisionMode::DoubleFloat, PrecisionMode::Double, PrecisionMode::Perturbation};
+
+        for (PrecisionMode pm : modes) {
             precisionMode_ = pm;
+            perturb_.invalidate();
             auto timedRun = [&]() -> double {
                 glFinish();
                 auto t0 = std::chrono::steady_clock::now();
@@ -596,7 +710,9 @@ int Viewer::runBench() {
                 gpu_.pollComputeMs();
                 return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             };
-            // Warm up (shader compile, GPU clocks ramping out of idle) for >= 300 ms.
+            // The first run builds the reference orbit; then warm up for >= 300 ms
+            // so shader compiles and GPU clock ramp-up are excluded.
+            if (timedRun() < 0) return 1;
             for (double spent = 0; spent < 300.0;) {
                 double ms = timedRun();
                 if (ms < 0) return 1;
@@ -604,20 +720,26 @@ int Viewer::runBench() {
             }
             std::vector<double> times;
             for (int r = 0; r < kRuns; ++r) times.push_back(timedRun());
-            glGetTextureImage(target.texture(), 0, GL_RED, GL_FLOAT, static_cast<GLsizei>(gpuOut.size() * 4),
-                              gpuOut.data());
-            size_t match = 0;
-            for (size_t i = 0; i < gpuOut.size(); ++i) {
-                const float a = gpuOut[i], b = cpuRef[i];
-                // Orbits are chaotic, so last-bit differences between FMA orderings grow
-                // with depth; count pixels with the same class and a close smooth count.
-                if ((a < 0) == (b < 0) && (a < 0 || std::abs(a - b) <= std::max(0.5f, 0.01f * b))) ++match;
+            const double gms = median(times);
+
+            char agree[32] = "-";
+            if (bv.cpuReference) {
+                glGetTextureImage(target.texture(), 0, GL_RED, GL_FLOAT, static_cast<GLsizei>(gpuOut.size() * 4),
+                                  gpuOut.data());
+                size_t match = 0;
+                for (size_t i = 0; i < gpuOut.size(); ++i) {
+                    const float a = gpuOut[i], b = cpuRef[i];
+                    // Orbits are chaotic, so last-bit differences grow with depth; count
+                    // pixels with the same class and a close smooth iteration count.
+                    if ((a < 0) == (b < 0) && (a < 0 || std::abs(a - b) <= std::max(0.5f, 0.01f * b))) ++match;
+                }
+                std::snprintf(agree, sizeof(agree), "%.2f%%", 100.0 * match / gpuOut.size());
             }
-            double gms = median(times);
-            char pct[32];
-            std::snprintf(pct, sizeof(pct), "%.2f%%", 100.0 * match / gpuOut.size());
-            std::printf("%-16s %-20s %10.2f %10.0f %12s\n", bv.name, precisionName(lastPrecision_), gms,
-                        W * double(H) / (gms * 1000), pct);
+            std::printf("%-15s %-34s %9.2f %8.0f %10s\n", bv.name, methodName(lastMethod_), gms,
+                        W * double(H) / (gms * 1000), agree);
+            if (isPerturb(lastMethod_))
+                std::printf("%-15s   reference %d iters, %d bits, %.1f ms; BLA %d levels, %.1f ms\n", "", refLength_,
+                            (refLimbs_ - 1) * 64, refMs_, blaLevels_, blaMs_);
         }
         std::printf("\n");
     }

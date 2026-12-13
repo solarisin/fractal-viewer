@@ -1,0 +1,98 @@
+#version 460
+// Perturbation kernel for the Mandelbrot set with bilinear approximation (BLA)
+// and rebasing. Each pixel iterates only delta = z - Z, its difference from a
+// high-precision reference orbit Z computed on the CPU:
+//     delta' = (2Z + delta) * delta + dc
+// BLA entries skip 2^k iterations at once while delta is small enough for the
+// step to be linear. When |z| < |delta| (or the reference runs out) the pixel
+// rebases onto the start of the reference orbit, which removes glitches.
+//
+// The host may insert "#define DELTA_DOUBLE" at the marker below to iterate
+// deltas in fp64 (needed once pixel spacing approaches the fp32 exponent range).
+//@DEFINES@
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(r32f, binding = 0) uniform writeonly image2D u_out;
+
+#ifdef DELTA_DOUBLE
+#define REAL double
+#define VEC2 dvec2
+#else
+#define REAL float
+#define VEC2 vec2
+#endif
+
+layout(std430, binding = 1) readonly buffer RefOrbit { REAL u_ref[]; };  // (re, im) per iteration
+layout(std430, binding = 2) readonly buffer BlaData { REAL u_bla[]; };   // 5 per entry: A, B, R
+
+uniform ivec2  u_size;
+uniform ivec2  u_tileOffset;
+uniform dvec2  u_refOffset;   // view center minus reference point
+uniform double u_pixelSize;
+uniform int    u_refCount;    // number of stored Z values
+uniform int    u_maxIter;
+uniform float  u_bailout2;
+uniform int    u_blaLevels;
+uniform int    u_blaOffset[32];
+uniform int    u_blaCount[32];
+
+VEC2 cmul(VEC2 a, VEC2 b) { return VEC2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x); }
+VEC2 refZ(int m) { return VEC2(u_ref[2 * m], u_ref[2 * m + 1]); }
+// Max-norm: avoids squaring, which would underflow for tiny deltas.
+REAL nrmInf(VEC2 a) { return max(abs(a.x), abs(a.y)); }
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy) + u_tileOffset;
+    if (any(greaterThanEqual(px, u_size))) return;
+
+    dvec2 off = u_refOffset + (dvec2(px) + 0.5lf - dvec2(u_size) * 0.5lf) * u_pixelSize;
+    VEC2 dc = VEC2(off);
+    VEC2 dz = VEC2(0.0);
+    int m = 0;
+    int n = 0;
+    float result = -1.0;
+
+    while (n < u_maxIter) {
+        VEC2 z = refZ(m) + dz;
+        float r2 = float(dot(z, z));
+        if (r2 > u_bailout2) {
+            result = max(0.0, float(n) - log2(0.5 * log(r2)));
+            break;
+        }
+        if (nrmInf(z) < nrmInf(dz) || m == u_refCount - 1) {
+            dz = z;  // rebase onto Z_0 = 0
+            m = 0;
+        }
+
+        // Radii shrink with level at a fixed start index (a merged entry's radius
+        // is at most its first half's), so test level 0 first: if it fails no
+        // skip is possible, which keeps the common no-skip case to one read.
+        bool skipped = false;
+        if (m > 0 && u_blaLevels > 0 && m - 1 < u_blaCount[0] && n < u_maxIter) {
+            REAL dzn = nrmInf(dz) * REAL(1.4142135);  // >= |dz|
+            if (dzn < u_bla[(u_blaOffset[0] + m - 1) * 5 + 4]) {
+                int k = 0;
+                int kmax = (m == 1) ? u_blaLevels - 1 : min(findLSB(m - 1), u_blaLevels - 1);
+                while (k < kmax) {
+                    int k1 = k + 1;
+                    int j1 = (m - 1) >> k1;
+                    if (j1 >= u_blaCount[k1] || n + (1 << k1) > u_maxIter) break;
+                    if (!(dzn < u_bla[(u_blaOffset[k1] + j1) * 5 + 4])) break;
+                    k = k1;
+                }
+                int b = (u_blaOffset[k] + ((m - 1) >> k)) * 5;
+                VEC2 A = VEC2(u_bla[b], u_bla[b + 1]);
+                VEC2 B = VEC2(u_bla[b + 2], u_bla[b + 3]);
+                dz = cmul(A, dz) + cmul(B, dc);
+                m += 1 << k;
+                n += 1 << k;
+                skipped = true;
+            }
+        }
+        if (!skipped) {
+            dz = cmul(REAL(2.0) * refZ(m) + dz, dz) + dc;
+            ++m;
+            ++n;
+        }
+    }
+    imageStore(u_out, px, vec4(result));
+}

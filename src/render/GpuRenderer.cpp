@@ -4,12 +4,15 @@
 #include "render/GlUtil.h"
 
 #include <algorithm>
+#include <cmath>
+#include <cstdlib>
 
 namespace fv {
 
 namespace {
 
-constexpr int kTile = 1024;      // pixels per dispatch side
+constexpr int kTileDirect = 1024;   // pixels per dispatch side, direct kernels
+constexpr int kTilePerturb = 256;   // smaller for perturbation: deep frames can be slow
 constexpr int kLocalSize = 16;   // must match escape_time.comp
 
 const char* precisionFile(Precision p) {
@@ -87,6 +90,11 @@ void GpuRenderer::shutdown() {
     if (colorProgram_) glDeleteProgram(colorProgram_);
     if (vao_) glDeleteVertexArrays(1, &vao_);
     if (timer_) glDeleteQueries(1, &timer_);
+    if (refBuf_) glDeleteBuffers(1, &refBuf_);
+    if (blaBuf_) glDeleteBuffers(1, &blaBuf_);
+    refBuf_ = blaBuf_ = 0;
+    refUploaded_ = blaUploaded_ = 0;
+    uploadedTier_ = -1;
     colorProgram_ = vao_ = timer_ = 0;
 }
 
@@ -109,30 +117,20 @@ GLuint GpuRenderer::program(const FractalDef& f, Precision p, std::string& err) 
     return prog;
 }
 
-bool GpuRenderer::compute(const ComputeRequest& req, IterTarget& target, std::string& err) {
-    GLuint prog = program(*req.fractal, req.precision, err);
-    if (!prog) return false;
-
-    const int w = target.width(), h = target.height();
-    glUseProgram(prog);
-    glUniform2i(glGetUniformLocation(prog, "u_size"), w, h);
-    glUniform2d(glGetUniformLocation(prog, "u_center"), req.view.centerX, req.view.centerY);
-    glUniform1d(glGetUniformLocation(prog, "u_pixelSize"), req.view.pixelSize(h));
-    glUniform1i(glGetUniformLocation(prog, "u_maxIter"), req.maxIter);
-    glUniform1f(glGetUniformLocation(prog, "u_bailout2"), static_cast<float>(req.bailout2));
-    glUniform1fv(glGetUniformLocation(prog, "u_params"), kMaxParams, req.params.data());
-    glBindImageTexture(0, target.texture(), 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_R32F);
-
+void GpuRenderer::dispatchTiles(GLuint prog, int w, int h, int tile, bool syncPerTile) {
     const bool timed = !timerPending_;
     if (timed) glBeginQuery(GL_TIME_ELAPSED, timer_);
 
+    // Several smaller dispatches keep each GPU submission short, so a slow
+    // (deep, high-iteration) frame cannot trip the Windows GPU watchdog.
     const GLint tileLoc = glGetUniformLocation(prog, "u_tileOffset");
-    for (int ty = 0; ty < h; ty += kTile) {
-        for (int tx = 0; tx < w; tx += kTile) {
-            const int tw = std::min(kTile, w - tx), th = std::min(kTile, h - ty);
+    for (int ty = 0; ty < h; ty += tile) {
+        for (int tx = 0; tx < w; tx += tile) {
+            const int tw = std::min(tile, w - tx), th = std::min(tile, h - ty);
             glUniform2i(tileLoc, tx, ty);
             glDispatchCompute((tw + kLocalSize - 1) / kLocalSize, (th + kLocalSize - 1) / kLocalSize, 1);
-            if (req.syncPerTile) glFinish();
+            if (syncPerTile) glFinish();
+            else glFlush();
         }
     }
 
@@ -141,6 +139,107 @@ bool GpuRenderer::compute(const ComputeRequest& req, IterTarget& target, std::st
         timerPending_ = true;
     }
     glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT | GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+}
+
+bool GpuRenderer::compute(const ComputeRequest& req, IterTarget& target, std::string& err) {
+    GLuint prog = program(*req.fractal, req.precision, err);
+    if (!prog) return false;
+
+    const int w = target.width(), h = target.height();
+    glUseProgram(prog);
+    glUniform2i(glGetUniformLocation(prog, "u_size"), w, h);
+    glUniform2d(glGetUniformLocation(prog, "u_center"), req.view.centerX.toDouble(), req.view.centerY.toDouble());
+    glUniform1d(glGetUniformLocation(prog, "u_pixelSize"), req.view.pixelSize(h));
+    glUniform1i(glGetUniformLocation(prog, "u_maxIter"), req.maxIter);
+    glUniform1f(glGetUniformLocation(prog, "u_bailout2"), static_cast<float>(req.bailout2));
+    glUniform1fv(glGetUniformLocation(prog, "u_params"), kMaxParams, req.params.data());
+    glBindImageTexture(0, target.texture(), 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_R32F);
+    dispatchTiles(prog, w, h, kTileDirect, req.syncPerTile);
+    return true;
+}
+
+GLuint GpuRenderer::perturbProgram(bool doubleDelta, std::string& err) {
+    const std::string key = doubleDelta ? "perturb/double" : "perturb/float";
+    if (auto it = programs_.find(key); it != programs_.end()) return it->second;
+    std::string src(shaders::get("perturb_mandelbrot.comp"));
+    replaceOnce(src, "//@DEFINES@", doubleDelta ? "#define DELTA_DOUBLE" : "");
+    std::string log;
+    GLuint cs = gl::compileShader(GL_COMPUTE_SHADER, src, log);
+    GLuint prog = cs ? gl::linkProgram({cs}, log) : 0;
+    if (!prog) {
+        err = key + ": " + log;
+        return 0;
+    }
+    programs_[key] = prog;
+    return prog;
+}
+
+void GpuRenderer::uploadPerturbData(const PerturbedRequest& req) {
+    const int tier = req.doubleDelta ? 1 : 0;
+    if (!refBuf_) glCreateBuffers(1, &refBuf_);
+    if (!blaBuf_) glCreateBuffers(1, &blaBuf_);
+
+    auto upload = [&](GLuint buf, const std::vector<double>& src, bool isBla) {
+        if (src.empty()) {
+            const double zero[6] = {};
+            glNamedBufferData(buf, sizeof(zero), zero, GL_STATIC_DRAW);
+            return;
+        }
+        if (req.doubleDelta) {
+            glNamedBufferData(buf, static_cast<GLsizeiptr>(src.size() * sizeof(double)), src.data(), GL_STATIC_DRAW);
+            return;
+        }
+        std::vector<float> f(src.size());
+        for (size_t i = 0; i < src.size(); ++i) f[i] = static_cast<float>(src[i]);
+        if (isBla) {
+            // An entry whose coefficients overflow fp32 must never be used.
+            for (size_t e = 0; e + 4 < f.size(); e += 5)
+                for (int c = 0; c < 4; ++c)
+                    if (!std::isfinite(f[e + c])) f[e + 4] = 0.0f;
+        }
+        glNamedBufferData(buf, static_cast<GLsizeiptr>(f.size() * sizeof(float)), f.data(), GL_STATIC_DRAW);
+    };
+
+    if (refUploaded_ != req.refVersion || uploadedTier_ != tier) {
+        upload(refBuf_, req.ref->z, false);
+        refUploaded_ = req.refVersion;
+    }
+    if (blaUploaded_ != req.blaVersion || uploadedTier_ != tier) {
+        upload(blaBuf_, req.bla->data, true);
+        blaUploaded_ = req.blaVersion;
+    }
+    uploadedTier_ = tier;
+}
+
+bool GpuRenderer::computePerturbed(const PerturbedRequest& req, IterTarget& target, std::string& err) {
+    GLuint prog = perturbProgram(req.doubleDelta, err);
+    if (!prog) return false;
+    uploadPerturbData(req);
+
+    const int w = target.width(), h = target.height();
+    const BlaTable& bla = *req.bla;
+    int offsets[32] = {}, counts[32] = {};
+    const int levels = std::min(bla.levels(), 32);
+    for (int k = 0; k < levels; ++k) {
+        offsets[k] = bla.levelOffset[k];
+        counts[k] = bla.levelCount[k];
+    }
+
+    glUseProgram(prog);
+    glUniform2i(glGetUniformLocation(prog, "u_size"), w, h);
+    glUniform2d(glGetUniformLocation(prog, "u_refOffset"), req.offsetX, req.offsetY);
+    glUniform1d(glGetUniformLocation(prog, "u_pixelSize"), req.pixelSize);
+    glUniform1i(glGetUniformLocation(prog, "u_refCount"), req.ref->count());
+    glUniform1i(glGetUniformLocation(prog, "u_maxIter"), req.maxIter);
+    glUniform1f(glGetUniformLocation(prog, "u_bailout2"), static_cast<float>(req.bailout2));
+    static const bool noBla = std::getenv("FV_NO_BLA") != nullptr;  // debugging aid
+    glUniform1i(glGetUniformLocation(prog, "u_blaLevels"), noBla ? 0 : levels);
+    glUniform1iv(glGetUniformLocation(prog, "u_blaOffset"), 32, offsets);
+    glUniform1iv(glGetUniformLocation(prog, "u_blaCount"), 32, counts);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, refBuf_);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, blaBuf_);
+    glBindImageTexture(0, target.texture(), 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_R32F);
+    dispatchTiles(prog, w, h, kTilePerturb, req.syncPerTile);
     return true;
 }
 

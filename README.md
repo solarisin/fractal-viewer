@@ -1,7 +1,8 @@
 # fractal-viewer
 
-A local, GPU-accelerated fractal explorer. It currently renders the Mandelbrot,
-Julia and Burning Ship sets in real time, and is built to grow to many more fractal types.
+A local, GPU-accelerated fractal explorer. It renders the Mandelbrot, Julia and
+Burning Ship sets in real time, zooms the Mandelbrot set to about 1e-290 using
+perturbation with bilinear approximation, and is built to grow to many more fractal types.
 
 ## Building
 
@@ -41,7 +42,8 @@ Command-line modes:
 
 ```
 fractal-viewer --bench                       # GPU vs CPU timings and agreement
-fractal-viewer --export out.png --size 3840x2160 --view -0.7436438870371587 0.1318259042053120 1e-9
+fractal-viewer --export out.png --size 3840x2160 --view -0.743643887037158704752191506114774 0.131825904205311970493132056385139 1e-25
+fractal-viewer --view 0 1 1e-200            # start the viewer at a location (Copy location in the panel)
 fractal-viewer --help
 ```
 
@@ -50,12 +52,14 @@ fractal-viewer --help
 ```
 src/
   app/        window, input, ImGui panel, export, benchmark
-  core/       ViewState: resolution-independent camera (center + visible height)
+  core/       ViewState: resolution-independent camera (arbitrary-precision center + visible height)
+  perturb/    BigFixed arbitrary-precision numbers, reference orbits, BLA tables
   fractals/   FractalDef registry: one entry per fractal type
   render/     GpuRenderer (compute + colorize passes), palettes, shader embedding
   cpu/        SIMD CPU kernels (AVX-512 / AVX2 / scalar, runtime dispatch) + thread pool
 shaders/
   escape_time.comp      generic escape-time compute kernel
+  perturb_mandelbrot.comp  perturbation + BLA kernel (fp32 or fp64 deltas)
   precision/*.glsl      complex arithmetic in fp32, df64 (double-float) or fp64
   fractals/*.glsl       per-fractal init/step functions
   colorize.vert/.frag   palette mapping + supersample resolve
@@ -71,7 +75,16 @@ shaders/
 - **Precision ladder.** fp32 for shallow views; **df64** (each real is an unevaluated
   sum of two floats, roughly 47 mantissa bits) for deeper views; native fp64 beyond that. Consumer
   GPUs run fp64 at 1/64 rate, so df64 is about 4x faster than native fp64 on an RTX 5080.
-  *Auto* picks a precision from the pixel spacing.
+  Past that, the Mandelbrot set switches to perturbation (below). *Auto* picks the
+  method from the pixel spacing.
+- **Deep zoom.** The view center is a fixed-point `BigFixed` number whose precision grows
+  with zoom. One reference orbit is iterated on the CPU at that precision, and every pixel
+  iterates only its difference from it, `delta' = (2Z + delta) delta + dc`, in fp32 (pixel
+  spacing above 1e-34) or fp64. A bilinear-approximation table skips up to thousands of
+  iterations at a time while the step stays linear. When the pixel's orbit passes closer
+  to zero than its delta, the pixel rebases onto the start of the reference orbit, so
+  glitches never need detecting. The reference and table are reused while you pan, and
+  rebuilt only when the view moves far, deepens past their precision, or needs more iterations.
 - **CPU path.** fp64 SIMD kernels with masked lanes, two vectors in flight per loop for
   FMA latency hiding, and a persistent thread pool. The CPU path is the reference
   implementation for `--bench`.
@@ -86,12 +99,21 @@ shaders/
 | Seahorse valley 1e-4, 3k iterations | 7.9 ms | 0.40 ms* | 2.7 ms | 12.6 ms |
 | Seahorse valley 1e-9, 8k iterations | 40.6 ms | — | 17.5 ms | 69.0 ms |
 
+Deep zoom (perturbation + BLA, same machine and resolution), at the Misiurewicz point c = i:
+
+| Depth | Delta type | Frame | Reference orbit | BLA table |
+| --- | --- | ---: | ---: | ---: |
+| 1e-30, 20k iterations | fp32 | 1.0 ms | 1.0 ms (192 bits) | 0.4 ms |
+| 1e-100, 50k iterations | fp64 | 9.5 ms | 3.2 ms (448 bits) | 0.9 ms |
+| 1e-250, 100k iterations | fp64 | 10.0 ms | 10.0 ms (960 bits) | 1.8 ms |
+
 \* fp32 is already visibly wrong at this depth. A dash means the image is fully degenerate.
 
 ## Roadmap
 
-- Deep zoom past 1e-13: perturbation theory with a high-precision reference orbit
-  (CPU, MPFR) and bilinear approximation (BLA) for iteration skipping
+- Zoom past 1e-290: extended-exponent (float + int exponent) deltas
+- Perturbation for more formulas (Burning Ship, Multibrot), and a CPU AVX-512 perturbation path
+- Reference orbit off the UI thread, Karatsuba multiplication for very deep references
 - Progressive and tiled refinement, with rendering off the UI thread
 - More fractals (Multibrot, Tricorn, Phoenix, Newton, Lyapunov, IFS and flame types, 3D)
 - Palette editor, distance-estimation and other coloring methods

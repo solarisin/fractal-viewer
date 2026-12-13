@@ -13,7 +13,8 @@ struct AppOptions {
     // Optional starting state (also applies to --export).
     std::string fractal;         // fractal id, e.g. "mandelbrot"
     bool hasView = false;
-    double centerX = 0, centerY = 0, viewHeight = 0;
+    std::string centerX, centerY;  // decimal strings, any number of digits
+    double viewHeight = 0;
     std::string precision;       // auto | float | df64 | double
     bool cpu = false;
     int iterations = 0;          // 0 = automatic

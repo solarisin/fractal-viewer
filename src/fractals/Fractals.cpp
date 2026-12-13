@@ -13,6 +13,7 @@ std::span<const FractalDef> fractals() {
             .defaultView = {-0.6, 0.0, 2.6},
             .params = {},
             .cpuRow = cpu::mandelbrotRow(),
+            .perturbation = true,
         },
         {
             .id = "julia",
