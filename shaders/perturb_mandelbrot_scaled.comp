@@ -6,7 +6,8 @@
 // (native fp64 runs at 1/64 rate on consumer GPUs).
 //
 // Same algorithm as perturb_mandelbrot.comp: delta' = (2Z + delta) delta + dc,
-// BLA skips while |delta| < R, rebase when |Z + delta| < |delta|.
+// BLA skips while |delta| < R, rebase when |Z + delta| < |delta|. Julia sets use
+// the same kernel with delta_0 = dc and no dc term.
 layout(local_size_x = 16, local_size_y = 16) in;
 layout(r32f, binding = 0) uniform writeonly image2D u_out;
 
@@ -18,6 +19,9 @@ uniform ivec2  u_tileOffset;
 uniform dvec2  u_refOffset;
 uniform double u_pixelSize;
 uniform int    u_refCount;
+uniform int    u_baseEnd;     // last Z of the base orbit (rebase target)
+uniform int    u_mainStart;   // first Z of the reference point's orbit
+uniform int    u_julia;       // 1: z' = z^2 + k, delta_0 = dc, no dc term
 uniform int    u_maxIter;
 uniform float  u_bailout2;
 uniform int    u_blaLevels;
@@ -72,6 +76,13 @@ void main() {
     vec2 d = vec2(0.0);  // delta mantissa
     int e = kZeroExp;    // delta exponent
     int m = 0;
+    if (u_julia != 0) {
+        d = c;
+        e = f;
+        c = vec2(0.0);
+        f = kZeroExp;
+        m = u_mainStart;
+    }
     int n = 0;
     float result = -1.0;
 
@@ -95,7 +106,7 @@ void main() {
             result = max(0.0, float(n) - log2(0.5 * log(r2)));
             break;
         }
-        if (m == u_refCount - 1) {
+        if (m == u_baseEnd || m == u_refCount - 1) {
             // Reference exhausted: continue from z itself on Z_0 = 0.
             addScaled(zm, ze, d, e, d, e);
             m = 0;

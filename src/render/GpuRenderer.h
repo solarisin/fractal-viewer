@@ -59,7 +59,7 @@ struct ColorParams {
 // native fp64, or fp32 mantissa + int exponent ("scaled", any depth at fp32 speed).
 enum class DeltaType { Float = 0, Double = 1, Scaled = 2 };
 
-// One frame of perturbation rendering (Mandelbrot), prepared by PerturbationEngine.
+// One frame of perturbation rendering (Mandelbrot or Julia), prepared by PerturbationEngine.
 struct PerturbedRequest {
     const ReferenceOrbit* ref = nullptr;
     const BlaTable* bla = nullptr;

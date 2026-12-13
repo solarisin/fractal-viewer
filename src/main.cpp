@@ -33,11 +33,12 @@ static void attachConsoleIfNeeded() {}
 static void printUsage() {
     std::printf(
         "fractal-viewer [options]\n"
-        "  --bench               print GPU/CPU timings for a set of Mandelbrot views and exit\n"
+        "  --bench               print GPU/CPU timings for Mandelbrot and Julia views and exit\n"
         "  --export <file.png>   render the view to a PNG (2x2 supersampled) and exit\n"
         "  --size <W>x<H>        window or export size (default 1600x900)\n"
         "  --fractal <id>        mandelbrot | julia | burning_ship\n"
         "  --view <re> <im> <h>  start at center re+im*i with visible height h\n"
+        "  --params <a,b,...>    fractal parameters, e.g. the Julia constant: --params -0.8,0.156\n"
         "  --precision <p>       auto | float | df64 | double | perturbation | perturbation-fp64\n"
         "  --cpu                 use the SIMD CPU backend where available\n"
         "  --iterations <n>      fixed iteration limit (default: automatic)\n");
@@ -66,6 +67,13 @@ int main(int argc, char** argv) {
             opt.centerX = argv[++i];
             opt.centerY = argv[++i];
             opt.viewHeight = std::strtod(argv[++i], nullptr);
+        } else if (a == "--params" && i + 1 < argc) {
+            for (const char* p = argv[++i]; *p;) {
+                char* end = nullptr;
+                opt.params.push_back(static_cast<float>(std::strtod(p, &end)));
+                if (end == p) break;
+                p = *end == ',' ? end + 1 : end;
+            }
         } else if (a == "--precision" && i + 1 < argc) {
             opt.precision = argv[++i];
         } else if (a == "--cpu") {

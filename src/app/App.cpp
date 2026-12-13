@@ -244,7 +244,7 @@ void Viewer::selectFractal(int index) {
 }
 
 Method Viewer::methodFor(int targetHeight) const {
-    const bool canPerturb = fractal().perturbation;
+    const bool canPerturb = (fractal().perturb != PerturbKind::None);
     switch (precisionMode_) {
     case PrecisionMode::Float: return Method::Float;
     case PrecisionMode::DoubleFloat: return Method::DoubleFloat;
@@ -294,7 +294,7 @@ bool Viewer::computeInto(IterTarget& target, int w, int h, bool forExport) {
         const double epsilon = dbl ? std::ldexp(1.0, -53) : std::ldexp(1.0, -24);
         const DeltaType delta = dbl ? DeltaType::Double
                                 : method == Method::PerturbScaled ? DeltaType::Scaled : DeltaType::Float;
-        const auto frame = perturb_.prepare(view_, w, h, iterations(), kBailout2, epsilon);
+        const auto frame = perturb_.prepare(fractal().perturb, view_, w, h, iterations(), kBailout2, epsilon, params_[0], params_[1]);
         PerturbedRequest req;
         req.ref = frame.ref;
         req.bla = frame.bla;
@@ -309,7 +309,7 @@ bool Viewer::computeInto(IterTarget& target, int w, int h, bool forExport) {
         req.syncPerTile = forExport;
         if (frame.refRebuilt) refMs_ = frame.ref->ms;
         if (frame.blaRebuilt) blaMs_ = frame.bla->ms;
-        refLength_ = frame.ref->count() - 1;
+        refLength_ = frame.ref->mainLength();
         refEscaped_ = frame.ref->escaped;
         refLimbs_ = frame.ref->cx.limbs();
         blaLevels_ = frame.bla->levels();
@@ -503,7 +503,7 @@ void Viewer::drawUi() {
         if (ImGui::Combo("Precision", &pm, modes, 6)) { precisionMode_ = static_cast<PrecisionMode>(pm); dirty_ = true; }
         ImGui::TextWrapped("Using %s", methodName(lastMethod_));
         if (lastH_ > 0 && precisionExhausted(view_, lastH_, lastMethod_))
-            ImGui::TextColored(ImVec4(1, 0.6f, 0.2f, 1), fractal().perturbation
+            ImGui::TextColored(ImVec4(1, 0.6f, 0.2f, 1), (fractal().perturb != PerturbKind::None)
                 ? "Precision limit reached: select Auto or perturbation"
                 : "Precision limit reached for this fractal");
     } else if (lastH_ > 0 && relativePixelSize(view_, lastH_) < 1e-15) {
@@ -606,6 +606,7 @@ int Viewer::run(const AppOptions& opt) {
     }
     for (int i = 0; i < static_cast<int>(fractals().size()); ++i)
         if (opt.fractal == fractals()[i].id) selectFractal(i);
+    for (size_t i = 0; i < opt.params.size() && i < params_.size(); ++i) params_[i] = opt.params[i];
     if (opt.hasView) {
         view_ = ViewState(BigFixed::fromString(opt.centerX), BigFixed::fromString(opt.centerY),
                           std::clamp(opt.viewHeight, ViewState::kMinHeight, ViewState::kMaxHeight));
@@ -669,6 +670,8 @@ int Viewer::runBench() {
         ViewState view;
         int iters;
         bool cpuReference;  // CPU fp64 is only a valid reference while fp64 resolves pixels
+        int fractal = 0;    // index into fractals()
+        float kx = 0, ky = 0;  // Julia constant
     };
     const double sx = -0.743643887037158704752191506114774, sy = 0.131825904205311970493132056385139;
     const char* kSx = "-0.743643887037158704752191506114774";
@@ -684,6 +687,11 @@ int Viewer::runBench() {
         {"c=i 1e-30", {0.0, 1.0, 1e-30}, 20000, false},
         {"c=i 1e-100", {0.0, 1.0, 1e-100}, 50000, false},
         {"c=i 1e-250", {0.0, 1.0, 1e-250}, 100000, false},
+        // Julia set for k = i: the critical point 0 is preperiodic, so it lies on the
+        // Julia set and shows detail at every depth.
+        {"julia i 1e-30", {0.0, 0.0, 1e-30}, 20000, false, 1, 0.0f, 1.0f},
+        {"julia i 1e-100", {0.0, 0.0, 1e-100}, 50000, false, 1, 0.0f, 1.0f},
+        {"julia i 1e-250", {0.0, 0.0, 1e-250}, 100000, false, 1, 0.0f, 1.0f},
     };
     constexpr int W = 1920, H = 1080, kRuns = 5;
 
@@ -698,6 +706,11 @@ int Viewer::runBench() {
     auto median = [](std::vector<double> v) { std::sort(v.begin(), v.end()); return v[v.size() / 2]; };
 
     for (const auto& bv : views) {
+        selectFractal(bv.fractal);
+        if (fractals()[bv.fractal].perturb == PerturbKind::Julia) {
+            params_[0] = bv.kx;
+            params_[1] = bv.ky;
+        }
         view_ = bv.view;
         autoIter_ = false;
         maxIter_ = bv.iters;

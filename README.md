@@ -1,8 +1,8 @@
 # fractal-viewer
 
 A local, GPU-accelerated fractal explorer. It renders the Mandelbrot, Julia and
-Burning Ship sets in real time, zooms the Mandelbrot set to about 1e-290 using
-perturbation with bilinear approximation, and is built to grow to many more fractal types.
+Burning Ship sets in real time, zooms the Mandelbrot and Julia sets to about 1e-290
+using perturbation with bilinear approximation, and is built to grow to many more fractal types.
 
 ## Building
 
@@ -76,7 +76,7 @@ shaders/
 - **Precision ladder.** fp32 for shallow views; **df64** (each real is an unevaluated
   sum of two floats, roughly 47 mantissa bits) for deeper views; native fp64 beyond that. Consumer
   GPUs run fp64 at 1/64 rate, so df64 is about 4x faster than native fp64 on an RTX 5080.
-  Past that, the Mandelbrot set switches to perturbation (below). *Auto* picks the
+  Past that, the Mandelbrot and Julia sets switch to perturbation (below). *Auto* picks the
   method from the pixel spacing.
 - **Deep zoom.** The view center is a fixed-point `BigFixed` number whose precision grows
   with zoom. One reference orbit is iterated on the CPU at that precision, and every pixel
@@ -88,6 +88,12 @@ shaders/
   to zero than its delta, the pixel rebases onto the start of the reference orbit, so
   glitches never need detecting. The reference and table are reused while you pan, and
   rebuilt only when the view moves far, deepens past their precision, or needs more iterations.
+- **Julia deep zoom.** Same kernels, with `delta' = (2Z + delta) delta`: a delta starts
+  at the pixel's offset and there is no dc term. The reference buffer holds the critical
+  orbit (0, k, k^2 + k, ...) first, which pixels rebase onto, and then the orbit of the view
+  center. Near the critical point deltas get squared, so they can fall far below the pixel
+  size; the reference precision is raised to match (up to about 2500 bits), and only scaled
+  deltas have the range for it. fp64 deltas underflow there below about 1e-150.
 - **CPU path.** fp64 SIMD kernels with masked lanes, two vectors in flight per loop for
   FMA latency hiding, and a persistent thread pool. The CPU path is the reference
   implementation for `--bench`.
@@ -109,6 +115,14 @@ Deep zoom (perturbation + BLA, same machine and resolution), at the Misiurewicz 
 | 1e-30, 20k iterations | 2.1 ms | 9.3 ms | 1.5 ms (192 bits) | 0.6 ms |
 | 1e-100, 50k iterations | 2.2 ms | 9.6 ms | 3.8 ms (448 bits) | 1.4 ms |
 | 1e-250, 100k iterations | 2.0 ms | 10.1 ms | 10.1 ms (960 bits) | 1.9 ms |
+
+Julia set for k = i, zoomed into the critical point 0 (on the set, detailed at every depth):
+
+| Depth | Scaled fp32 deltas | Reference orbit | BLA table |
+| --- | ---: | ---: | ---: |
+| 1e-30, 20k iterations | 2.6 ms | 4.4 ms (320 bits) | 0.9 ms |
+| 1e-100, 50k iterations | 2.4 ms | 14.7 ms (768 bits) | 2.1 ms |
+| 1e-250, 100k iterations | 2.7 ms | 52.9 ms (1792 bits) | 3.9 ms |
 
 Seahorse valley at 1e-31 with 20k iterations takes 2.9 ms with scaled deltas and 98 ms
 with fp64 deltas. These were measured with another viewer window open, so they run a little high.

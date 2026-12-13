@@ -7,6 +7,11 @@
 // step to be linear. When |z| < |delta| (or the reference runs out) the pixel
 // rebases onto the start of the reference orbit, which removes glitches.
 //
+// Julia sets (z' = z^2 + k) use the same kernel: delta starts at the pixel
+// offset, the step has no dc term, and pixels rebase onto the critical orbit
+// stored first in the buffer, while the reference point's orbit starts at
+// u_mainStart.
+//
 // The host may insert "#define DELTA_DOUBLE" at the marker below to iterate
 // deltas in fp64 (needed once pixel spacing approaches the fp32 exponent range).
 //@DEFINES@
@@ -29,6 +34,9 @@ uniform ivec2  u_tileOffset;
 uniform dvec2  u_refOffset;   // view center minus reference point
 uniform double u_pixelSize;
 uniform int    u_refCount;    // number of stored Z values
+uniform int    u_baseEnd;     // last Z of the base orbit (rebase target)
+uniform int    u_mainStart;   // first Z of the reference point's orbit
+uniform int    u_julia;       // 1: z' = z^2 + k, delta_0 = dc, no dc term
 uniform int    u_maxIter;
 uniform float  u_bailout2;
 uniform int    u_blaLevels;
@@ -48,6 +56,11 @@ void main() {
     VEC2 dc = VEC2(off);
     VEC2 dz = VEC2(0.0);
     int m = 0;
+    if (u_julia != 0) {
+        dz = dc;
+        dc = VEC2(0.0);
+        m = u_mainStart;
+    }
     int n = 0;
     float result = -1.0;
 
@@ -58,7 +71,7 @@ void main() {
             result = max(0.0, float(n) - log2(0.5 * log(r2)));
             break;
         }
-        if (nrmInf(z) < nrmInf(dz) || m == u_refCount - 1) {
+        if (nrmInf(z) < nrmInf(dz) || m == u_baseEnd || m == u_refCount - 1) {
             dz = z;  // rebase onto Z_0 = 0
             m = 0;
         }

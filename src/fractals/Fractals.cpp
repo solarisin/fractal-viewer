@@ -13,7 +13,7 @@ std::span<const FractalDef> fractals() {
             .defaultView = {-0.6, 0.0, 2.6},
             .params = {},
             .cpuRow = cpu::mandelbrotRow(),
-            .perturbation = true,
+            .perturb = PerturbKind::Mandelbrot,
         },
         {
             .id = "julia",
@@ -21,6 +21,7 @@ std::span<const FractalDef> fractals() {
             .shaderPath = "fractals/julia.glsl",
             .defaultView = {0.0, 0.0, 2.6},
             .params = {{"c real", -2.0f, 2.0f, -0.8f}, {"c imag", -2.0f, 2.0f, 0.156f}},
+            .perturb = PerturbKind::Julia,
         },
         {
             .id = "burning_ship",

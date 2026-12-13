@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <vector>
 
 namespace fv {
 
@@ -15,6 +16,7 @@ struct AppOptions {
     bool hasView = false;
     std::string centerX, centerY;  // decimal strings, any number of digits
     double viewHeight = 0;
+    std::vector<float> params;   // fractal parameters, in FractalDef order
     std::string precision;       // auto | float | df64 | double
     bool cpu = false;
     int iterations = 0;          // 0 = automatic

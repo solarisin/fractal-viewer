@@ -269,6 +269,9 @@ bool GpuRenderer::computePerturbed(const PerturbedRequest& req, IterTarget& targ
     glUniform2d(glGetUniformLocation(prog, "u_refOffset"), req.offsetX, req.offsetY);
     glUniform1d(glGetUniformLocation(prog, "u_pixelSize"), req.pixelSize);
     glUniform1i(glGetUniformLocation(prog, "u_refCount"), req.ref->count());
+    glUniform1i(glGetUniformLocation(prog, "u_baseEnd"), req.ref->baseEnd);
+    glUniform1i(glGetUniformLocation(prog, "u_mainStart"), req.ref->mainStart);
+    glUniform1i(glGetUniformLocation(prog, "u_julia"), req.ref->julia ? 1 : 0);
     glUniform1i(glGetUniformLocation(prog, "u_maxIter"), req.maxIter);
     glUniform1f(glGetUniformLocation(prog, "u_bailout2"), static_cast<float>(req.bailout2));
     static const bool noBla = std::getenv("FV_NO_BLA") != nullptr;  // debugging aid

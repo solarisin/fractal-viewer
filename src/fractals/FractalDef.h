@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/ViewState.h"
+#include "perturb/Perturbation.h"
 
 #include <span>
 #include <vector>
@@ -30,7 +31,7 @@ struct FractalDef {
     ViewState defaultView;
     std::vector<ParamDesc> params;
     CpuRowFn cpuRow = nullptr; // optional SIMD CPU implementation
-    bool perturbation = false; // deep zoom via perturbation + BLA (GPU)
+    PerturbKind perturb = PerturbKind::None; // deep zoom via perturbation + BLA (GPU)
 };
 
 std::span<const FractalDef> fractals();
