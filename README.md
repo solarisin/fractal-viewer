@@ -136,6 +136,12 @@ with fp64 deltas. These were measured with another viewer window open, so they r
 
 \* fp32 is already visibly wrong at this depth. A dash means the image is fully degenerate.
 
+## Working on the code
+
+[AGENTS.md](AGENTS.md) has the build rules and conventions, for people and coding agents. It links to
+guides on [adding a fractal](docs/adding-a-fractal.md), [deep zoom](docs/deep-zoom.md) and
+[verifying a change](docs/verifying.md).
+
 ## Roadmap
 
 - Zoom past 1e-290: the view height is still a double (the scaled deltas already go deeper)
