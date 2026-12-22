@@ -28,11 +28,12 @@ and verified by SHA-256.
 
 | Input | Action |
 | --- | --- |
-| Mouse wheel | Zoom at the cursor (hold Ctrl for fine steps) |
-| Left drag | Pan |
-| Left click | Center the view on that point |
+| Mouse wheel | Zoom at the cursor, or at the center while locked (hold Ctrl for fine steps) |
+| Left drag | Pan (keeps the lock) |
+| Left click | Center the view on that point and lock the zoom to it |
+| Right click | Unlock the zoom |
 | `+` / `-` | Zoom at the center |
-| `R` | Reset the view |
+| `R` | Reset the view and unlock |
 | `F1` | Show or hide the control panel |
 | `F12` | Export a PNG to `exports/` |
 

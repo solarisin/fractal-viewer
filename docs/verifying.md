@@ -61,6 +61,6 @@ kernel is fine (86% for fp64 at 1e-11).
 
 Nothing automated covers these. Ask the user, or say they are untested:
 
-- mouse: wheel zoom, drag to pan, click to center
+- mouse: wheel zoom, drag to pan, click to center and lock, right-click to unlock
 - the panel: sliders, fractal and palette choices, export button
 - how it feels: frame pacing and the low-resolution preview while moving

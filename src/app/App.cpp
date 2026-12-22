@@ -118,6 +118,7 @@ private:
 
     const FractalDef& fractal() const { return fractals()[fractalIndex_]; }
     void selectFractal(int index);
+    void resetView();
     double zoom() const { return fractal().defaultView.height / view_.height; }
     int iterations() const { return autoIter_ ? autoIterations(zoom()) : maxIter_; }
     Method methodFor(int targetHeight) const;
@@ -132,6 +133,7 @@ private:
     void handleInput(int fbW, int fbH);
     void zoomAt(double fx, double fy, int fbW, int fbH, double factor);
     void drawUi();
+    void drawLockMarker();
 
     int runBench();
 
@@ -178,6 +180,7 @@ private:
     double dragX_ = 0, dragY_ = 0;
     double pressX_ = 0, pressY_ = 0;  // where the left button went down
     bool dragMoved_ = false;          // moved past the click threshold: a drag, not a click
+    bool zoomLocked_ = false;         // wheel zooms at the view center, not the cursor
     double lastScrollTime_ = -1.0;
     double lastFullMs_ = 0.0;
     double lastComputeMs_ = 0.0;
@@ -236,9 +239,15 @@ void Viewer::shutdown() {
     glfwTerminate();
 }
 
+void Viewer::resetView() {
+    view_ = fractal().defaultView;
+    zoomLocked_ = false;
+    dirty_ = true;
+}
+
 void Viewer::selectFractal(int index) {
     fractalIndex_ = index;
-    view_ = fractal().defaultView;
+    resetView();
     params_.fill(0.0f);
     for (size_t i = 0; i < fractal().params.size() && i < params_.size(); ++i)
         params_[i] = fractal().params[i].def;
@@ -386,7 +395,9 @@ void Viewer::onScroll(GLFWwindow* w, double, double dy) {
     if (winW <= 0 || winH <= 0 || fbW <= 0 || fbH <= 0) return;
     const bool fine = glfwGetKey(w, GLFW_KEY_LEFT_CONTROL) == GLFW_PRESS;
     const double step = fine ? 1.05 : 1.25;
-    self->zoomAt(mx * fbW / winW, my * fbH / winH, fbW, fbH, std::pow(step, -dy));
+    const double fx = self->zoomLocked_ ? fbW * 0.5 : mx * fbW / winW;
+    const double fy = self->zoomLocked_ ? fbH * 0.5 : my * fbH / winH;
+    self->zoomAt(fx, fy, fbW, fbH, std::pow(step, -dy));
     self->lastScrollTime_ = glfwGetTime();
 }
 
@@ -413,7 +424,9 @@ void Viewer::handleInput(int fbW, int fbH) {
     }
 
     // Left button: drag pans; a click (released without moving more than a few
-    // pixels) centers the view on the clicked point at the same zoom.
+    // pixels) centers the view on the clicked point at the same zoom and locks the
+    // wheel to it. Dragging keeps the lock, so the target can be nudged while
+    // zooming in. Right button: unlock.
     const bool down = glfwGetMouseButton(window_, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS;
     if (down && !dragging_ && !io.WantCaptureMouse) {
         dragging_ = true;
@@ -425,9 +438,11 @@ void Viewer::handleInput(int fbW, int fbH) {
         if (!dragMoved_) {
             const double ps = view_.pixelSize(fbH);
             view_.pan((pressX_ - fbW * 0.5) * ps, (fbH * 0.5 - pressY_) * ps);
+            zoomLocked_ = true;
             dirty_ = true;
         }
     }
+    if (!io.WantCaptureMouse && glfwGetMouseButton(window_, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS) zoomLocked_ = false;
     constexpr double kClickSlop = 4.0;  // framebuffer pixels
     if (dragging_ && !dragMoved_ && std::hypot(mx - pressX_, my - pressY_) > kClickSlop) dragMoved_ = true;
     if (dragging_ && dragMoved_ && (mx != dragX_ || my != dragY_)) {
@@ -439,7 +454,7 @@ void Viewer::handleInput(int fbW, int fbH) {
     }
 
     if (!io.WantCaptureKeyboard) {
-        if (ImGui::IsKeyPressed(ImGuiKey_R, false)) { view_ = fractal().defaultView; dirty_ = true; }
+        if (ImGui::IsKeyPressed(ImGuiKey_R, false)) resetView();
         if (ImGui::IsKeyPressed(ImGuiKey_F1, false)) showUi_ = !showUi_;
         if (ImGui::IsKeyPressed(ImGuiKey_F12, false))
             exportPng(timestampedPath(), fbW * exportMultiplier_, fbH * exportMultiplier_, exportSsaa_ ? 2 : 1);
@@ -451,6 +466,24 @@ void Viewer::handleInput(int fbW, int fbH) {
 }
 
 // ---- UI -----------------------------------------------------------------------
+
+// Open crosshair at the view center while the zoom is locked. Drawn even when the
+// panel is hidden, and hollow so it does not cover the target.
+void Viewer::drawLockMarker() {
+    if (!zoomLocked_) return;
+    const ImVec2 size = ImGui::GetIO().DisplaySize;
+    const float cx = size.x * 0.5f, cy = size.y * 0.5f, s = ImGui::GetStyle().FontScaleDpi;
+    ImDrawList* dl = ImGui::GetBackgroundDrawList();
+    const auto cross = [&](ImU32 color, float width) {
+        const float a = 6.0f * s, b = 14.0f * s;
+        dl->AddLine(ImVec2(cx - b, cy), ImVec2(cx - a, cy), color, width);
+        dl->AddLine(ImVec2(cx + a, cy), ImVec2(cx + b, cy), color, width);
+        dl->AddLine(ImVec2(cx, cy - b), ImVec2(cx, cy - a), color, width);
+        dl->AddLine(ImVec2(cx, cy + a), ImVec2(cx, cy + b), color, width);
+    };
+    cross(IM_COL32(0, 0, 0, 200), 4.0f * s);  // outline, visible on light colors
+    cross(IM_COL32(255, 255, 255, 230), 2.0f * s);
+}
 
 void Viewer::drawUi() {
     if (!showUi_) return;
@@ -477,9 +510,10 @@ void Viewer::drawUi() {
     ImGui::TextWrapped("Re %s", re.c_str());
     ImGui::TextWrapped("Im %s", im.c_str());
     ImGui::Text("Zoom %.4g x   (height %.3g)", zoom(), view_.height);
+    ImGui::TextUnformatted(zoomLocked_ ? "Zoom locked to center (right-click to unlock)" : "Zoom follows the cursor");
     if (view_.height <= ViewState::kMinHeight * 1.0001)
         ImGui::TextColored(ImVec4(1, 0.6f, 0.2f, 1), "Zoom limit reached (1e-290)");
-    if (ImGui::Button("Reset view (R)")) { view_ = fractal().defaultView; dirty_ = true; }
+    if (ImGui::Button("Reset view (R)")) resetView();
     ImGui::SameLine();
     if (ImGui::Button("Copy location")) {
         char h[32];
@@ -563,7 +597,7 @@ void Viewer::drawUi() {
     if (!error_.empty()) ImGui::TextColored(ImVec4(1, 0.3f, 0.3f, 1), "%s", error_.c_str());
 
     ImGui::SeparatorText("Controls");
-    ImGui::TextWrapped("Scroll: zoom at cursor (Ctrl = fine)   Drag: pan   Click: center here   +/-: zoom   R: reset   F12: export");
+    ImGui::TextWrapped("Scroll: zoom at cursor (Ctrl = fine)   Drag: pan   Click: center here and lock zoom   Right-click: unlock   +/-: zoom   R: reset   F12: export");
     ImGui::End();
 }
 
@@ -582,6 +616,7 @@ void Viewer::frame() {
     ImGui::NewFrame();
     handleInput(fbW, fbH);
     drawUi();
+    drawLockMarker();
 
     const bool interacting = dragging_ || (glfwGetTime() - lastScrollTime_ < 0.2);
     float scale = renderScale_;
