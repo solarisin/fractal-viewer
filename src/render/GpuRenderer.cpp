@@ -102,7 +102,7 @@ GLuint GpuRenderer::program(const FractalDef& f, Precision p, std::string& err) 
     std::string key = std::string(f.id) + "/" + precisionFile(p);
     if (auto it = programs_.find(key); it != programs_.end()) return it->second;
 
-    std::string src(shaders::get("escape_time.comp"));
+    std::string src(shaders::get(f.kernel));
     replaceOnce(src, "//@PRECISION@", shaders::get(precisionFile(p)));
     replaceOnce(src, "//@FRACTAL@", shaders::get(f.shaderPath));
 

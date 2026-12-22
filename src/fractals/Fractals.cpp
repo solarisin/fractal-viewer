@@ -30,6 +30,14 @@ std::span<const FractalDef> fractals() {
             .defaultView = {-0.45, 0.5, 2.8},
             .params = {},
         },
+        {
+            .id = "apollonian",
+            .name = "Apollonian Gasket",
+            .shaderPath = "fractals/apollonian.glsl",
+            .defaultView = {0.0, 0.0, 2.2},
+            .params = {},
+            .kernel = "apollonian.comp",
+        },
     };
     return defs;
 }

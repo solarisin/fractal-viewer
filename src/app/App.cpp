@@ -704,6 +704,8 @@ int Viewer::runBench() {
         {"julia i 1e-30", {0.0, 0.0, 1e-30}, 20000, false, 1, 0.0f, 1.0f},
         {"julia i 1e-100", {0.0, 0.0, 1e-100}, 50000, false, 1, 0.0f, 1.0f},
         {"julia i 1e-250", {0.0, 0.0, 1e-250}, 100000, false, 1, 0.0f, 1.0f},
+        {"gasket", fractals()[3].defaultView, 1000, false, 3},
+        {"gasket 1e-10", {0.35496449444422395, 0.83488085400956669, 1e-10}, 5000, false, 3},
     };
     constexpr int W = 1920, H = 1080, kRuns = 5;
 
@@ -738,7 +740,9 @@ int Viewer::runBench() {
         }
 
         std::vector<PrecisionMode> modes = {PrecisionMode::Perturbation, PrecisionMode::PerturbationFp64};
-        if (bv.cpuReference)
+        if (fractal().perturb == PerturbKind::None)
+            modes = {PrecisionMode::Float, PrecisionMode::DoubleFloat, PrecisionMode::Double};
+        else if (bv.cpuReference)
             modes = {PrecisionMode::Float, PrecisionMode::DoubleFloat, PrecisionMode::Double, PrecisionMode::Perturbation};
 
         for (PrecisionMode pm : modes) {

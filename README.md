@@ -1,8 +1,9 @@
 # fractal-viewer
 
 A local, GPU-accelerated fractal explorer. It renders the Mandelbrot, Julia and
-Burning Ship sets in real time, zooms the Mandelbrot and Julia sets to about 1e-290
-using perturbation with bilinear approximation, and is built to grow to many more fractal types.
+Burning Ship sets and the Apollonian gasket in real time, zooms the Mandelbrot and
+Julia sets to about 1e-290 using perturbation with bilinear approximation, and is
+built to grow to many more fractal types.
 
 ## Building
 
@@ -60,6 +61,7 @@ src/
   cpu/        SIMD CPU kernels (AVX-512 / AVX2 / scalar, runtime dispatch) + thread pool
 shaders/
   escape_time.comp      generic escape-time compute kernel
+  apollonian.comp       Apollonian gasket kernel (repeated circle inversion)
   perturb_mandelbrot.comp  perturbation + BLA kernel (fp32 or fp64 deltas)
   perturb_mandelbrot_scaled.comp  same, with fp32 mantissa + int exponent deltas
   precision/*.glsl      complex arithmetic in fp32, df64 (double-float) or fp64
@@ -95,6 +97,10 @@ shaders/
   center. Near the critical point deltas get squared, so they can fall far below the pixel
   size; the reference precision is raised to match (up to about 2500 bits), and only scaled
   deltas have the range for it. fp64 deltas underflow there below about 1e-150.
+- **Apollonian gasket.** Not an escape-time fractal, so it has its own kernel. Each pixel is
+  inverted in the circle around the gap it sits in until it lands in one of the four
+  starting circles; the number of inversions is the generation, which sets the color. It
+  uses the same fp32/df64/fp64 ladder and zooms to about 1e-12.
 - **CPU path.** fp64 SIMD kernels with masked lanes, two vectors in flight per loop for
   FMA latency hiding, and a persistent thread pool. The CPU path is the reference
   implementation for `--bench`.

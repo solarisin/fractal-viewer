@@ -32,6 +32,7 @@ struct FractalDef {
     std::vector<ParamDesc> params;
     CpuRowFn cpuRow = nullptr; // optional SIMD CPU implementation
     PerturbKind perturb = PerturbKind::None; // deep zoom via perturbation + BLA (GPU)
+    const char* kernel = "escape_time.comp"; // compute kernel that shaderPath plugs into
 };
 
 std::span<const FractalDef> fractals();

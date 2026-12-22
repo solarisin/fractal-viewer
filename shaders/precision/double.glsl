@@ -10,3 +10,6 @@ CPX   c_sqr(CPX a)         { return dvec2(a.x * a.x - a.y * a.y, 2.0lf * a.x * a
 CPX   c_abs(CPX a)         { return abs(a); }
 CPX   c_conj(CPX a)        { return dvec2(a.x, -a.y); }
 float c_norm2(CPX a)       { return float(dot(a, a)); }
+// Circle geometry (Apollonian gasket): |v|^2 - r2 and inversion v * r2 / |v|^2.
+float c_norm2_minus(CPX v, double r2) { return float(dot(v, v) - r2); }
+CPX   c_invert(CPX v, double r2)      { return v * (r2 / dot(v, v)); }

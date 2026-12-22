@@ -1,0 +1,74 @@
+#version 460
+// Apollonian gasket kernel. Four mutually tangent circles (the unit circle and
+// three equal inner ones) leave curved triangular gaps; the gasket fills every
+// gap with the circle tangent to its three sides, forever.
+//
+// Each gap lies inside a "dual" circle through its three corners, and inverting
+// in that circle maps the gap onto the outside of the dual circle, which is the
+// same gasket one generation shallower. So a pixel is inverted repeatedly until
+// it lands inside one of the four starting circles; the number of inversions is
+// the generation of the circle it belongs to. Points of the gasket itself never
+// land and are marked interior (-1).
+//
+// Output: a value from the generation plus the distance from the landing circle's
+// center as a fraction of its radius, so circles get radial shading.
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(r32f, binding = 0) uniform writeonly image2D u_out;
+
+uniform ivec2  u_size;
+uniform ivec2  u_tileOffset;
+uniform dvec2  u_center;
+uniform double u_pixelSize;
+uniform int    u_maxIter;
+uniform float  u_bailout2;   // unused
+uniform float  u_params[8];  // unused
+
+//@PRECISION@
+
+//@FRACTAL@
+
+// Generations are few compared with escape-time counts, so spread them out over
+// the palette; the smaller radial term keeps each circle one recognizable color.
+float shadeValue(int generation, float radial) { return 6.0 * (float(generation) + 0.35 * radial); }
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy) + u_tileOffset;
+    if (any(greaterThanEqual(px, u_size))) return;
+    dvec2 pd = u_center + (dvec2(px) + 0.5lf - dvec2(u_size) * 0.5lf) * u_pixelSize;
+    CPX p = c_from(pd);
+
+    float result = -1.0;
+    for (int n = 0; n < u_maxIter; ++n) {
+        // Outside the unit circle counts as inside the outermost "circle".
+        float outer = c_norm2_minus(p, 1.0lf);
+        if (outer > 0.0) {
+            result = shadeValue(n, 1.0 / sqrt(1.0 + outer));
+            break;
+        }
+        // Inside one of the three inner circles?
+        bool landed = false;
+        for (int k = 0; k < 3; ++k) {
+            CPX v = c_sub(p, c_from(innerCenter(k)));
+            float d = c_norm2_minus(v, kInnerR2);
+            if (d < 0.0) {
+                result = shadeValue(n, sqrt(clamp(1.0 + d / float(kInnerR2), 0.0, 1.0)));
+                landed = true;
+                break;
+            }
+        }
+        if (landed) break;
+
+        // In a gap: invert in the dual circle that contains it (the four dual
+        // circles are tangent, so exactly one does up to rounding).
+        int best = 0;
+        float bestQ = 1e30;
+        CPX bestV = c_zero();
+        for (int k = 0; k < 4; ++k) {
+            CPX v = c_sub(p, c_from(dualCenter(k)));
+            float q = c_norm2_minus(v, dualR2(k)) / float(dualR2(k));
+            if (q < bestQ) { bestQ = q; best = k; bestV = v; }
+        }
+        p = c_add(c_from(dualCenter(best)), c_invert(bestV, dualR2(best)));
+    }
+    imageStore(u_out, px, vec4(result));
+}

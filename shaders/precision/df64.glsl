@@ -61,3 +61,18 @@ CPX   c_sqr(CPX a) {
 CPX   c_abs(CPX a)         { return vec4(df_abs(a.xy), df_abs(a.zw)); }
 CPX   c_conj(CPX a)        { return vec4(a.xy, -a.zw); }
 float c_norm2(CPX a)       { return a.x * a.x + a.z * a.z; }
+vec2 df_div(vec2 a, vec2 b) {
+    float q1 = a.x / b.x;
+    vec2 r = df_sub(a, df_mul(vec2(q1, 0.0), b));
+    float q2 = r.x / b.x;
+    r = df_sub(r, df_mul(vec2(q2, 0.0), b));
+    float q3 = r.x / b.x;
+    return df_add(df_quick_two_sum(q1, q2), vec2(q3, 0.0));
+}
+vec2 df_norm2(CPX v) { return df_add(df_sqr(v.xy), df_sqr(v.zw)); }
+// Circle geometry (Apollonian gasket): |v|^2 - r2 and inversion v * r2 / |v|^2.
+float c_norm2_minus(CPX v, double r2) { vec2 d = df_sub(df_norm2(v), df_from(r2)); return d.x + d.y; }
+CPX   c_invert(CPX v, double r2) {
+    vec2 k = df_div(df_from(r2), df_norm2(v));
+    return vec4(df_mul(v.xy, k), df_mul(v.zw, k));
+}
