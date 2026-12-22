@@ -29,6 +29,7 @@ and verified by SHA-256.
 | --- | --- |
 | Mouse wheel | Zoom at the cursor (hold Ctrl for fine steps) |
 | Left drag | Pan |
+| Left click | Center the view on that point |
 | `+` / `-` | Zoom at the center |
 | `R` | Reset the view |
 | `F1` | Show or hide the control panel |

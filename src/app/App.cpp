@@ -176,6 +176,8 @@ private:
     bool lastWasPreview_ = false;
     bool dragging_ = false;
     double dragX_ = 0, dragY_ = 0;
+    double pressX_ = 0, pressY_ = 0;  // where the left button went down
+    bool dragMoved_ = false;          // moved past the click threshold: a drag, not a click
     double lastScrollTime_ = -1.0;
     double lastFullMs_ = 0.0;
     double lastComputeMs_ = 0.0;
@@ -410,15 +412,25 @@ void Viewer::handleInput(int fbW, int fbH) {
         my *= double(fbH) / winH;
     }
 
+    // Left button: drag pans; a click (released without moving more than a few
+    // pixels) centers the view on the clicked point at the same zoom.
     const bool down = glfwGetMouseButton(window_, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS;
     if (down && !dragging_ && !io.WantCaptureMouse) {
         dragging_ = true;
-        dragX_ = mx;
-        dragY_ = my;
-    } else if (!down) {
+        dragMoved_ = false;
+        dragX_ = pressX_ = mx;
+        dragY_ = pressY_ = my;
+    } else if (!down && dragging_) {
         dragging_ = false;
+        if (!dragMoved_) {
+            const double ps = view_.pixelSize(fbH);
+            view_.pan((pressX_ - fbW * 0.5) * ps, (fbH * 0.5 - pressY_) * ps);
+            dirty_ = true;
+        }
     }
-    if (dragging_ && (mx != dragX_ || my != dragY_)) {
+    constexpr double kClickSlop = 4.0;  // framebuffer pixels
+    if (dragging_ && !dragMoved_ && std::hypot(mx - pressX_, my - pressY_) > kClickSlop) dragMoved_ = true;
+    if (dragging_ && dragMoved_ && (mx != dragX_ || my != dragY_)) {
         const double ps = view_.pixelSize(fbH);
         view_.pan(-(mx - dragX_) * ps, (my - dragY_) * ps);
         dragX_ = mx;
@@ -551,7 +563,7 @@ void Viewer::drawUi() {
     if (!error_.empty()) ImGui::TextColored(ImVec4(1, 0.3f, 0.3f, 1), "%s", error_.c_str());
 
     ImGui::SeparatorText("Controls");
-    ImGui::TextWrapped("Scroll: zoom at cursor (Ctrl = fine)   Drag: pan   +/-: zoom   R: reset   F12: export");
+    ImGui::TextWrapped("Scroll: zoom at cursor (Ctrl = fine)   Drag: pan   Click: center here   +/-: zoom   R: reset   F12: export");
     ImGui::End();
 }
 
